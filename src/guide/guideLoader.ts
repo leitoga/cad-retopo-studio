@@ -7,16 +7,30 @@ export interface FeatureEdgeGraph {
   adj: Array<Array<{ to: number; dist: number }>>;
 }
 
+export interface GuideEdgeChain {
+  id: number;
+  points: Vec3[];
+  start: Vec3;
+  end: Vec3;
+  midpoint: Vec3;
+  length: number;
+  isClosed: boolean;
+}
+
 export interface GuideAsset {
   name: string;
   format: 'STL' | 'STEP' | 'DEMO';
   geometry: THREE.BufferGeometry;
+  /** High-priority corner vertices where >= 3 feature edges meet (flat Float32Array [x,y,z,...]) */
+  cornerVertices: Float32Array;
   /** Deduplicated vertices (flat Float32Array [x,y,z,...]) for fast snapping */
   snapVertices: Float32Array;
   /** Feature/CAD edges geometry for crisp visual reference */
   edgesGeometry: THREE.BufferGeometry;
   /** Graph of guide feature edges so creating an edge between 2 vertices follows curved guide edges! */
   featureGraph: FeatureEdgeGraph;
+  /** Decomposed continuous guide curves/edges (between corners) for direct selection & tracing */
+  edgeChains: GuideEdgeChain[];
   boundingBox: THREE.Box3;
   triangleCount: number;
 }
@@ -308,12 +322,189 @@ export function traceFeatureEdgeMidpoint(
   return nodes[path[Math.floor(path.length / 2)]];
 }
 
+/**
+ * Extracts high-priority CAD corner vertices (nodes where >= 3 feature edges meet,
+ * or sharp degree-2 corners with turn angle > 42°).
+ */
+function extractCornerVertices(graph: FeatureEdgeGraph): Float32Array {
+  const out: number[] = [];
+  const { nodes, adj } = graph;
+  for (let i = 0; i < nodes.length; i++) {
+    const deg = adj[i].length;
+    let isCorner = deg >= 3;
+    if (!isCorner && deg === 2) {
+      const a = nodes[adj[i][0].to];
+      const p = nodes[i];
+      const b = nodes[adj[i][1].to];
+      const d1x = p[0] - a[0], d1y = p[1] - a[1], d1z = p[2] - a[2];
+      const d2x = b[0] - p[0], d2y = b[1] - p[1], d2z = b[2] - p[2];
+      const l1 = Math.hypot(d1x, d1y, d1z);
+      const l2 = Math.hypot(d2x, d2y, d2z);
+      if (l1 > 1e-6 && l2 > 1e-6) {
+        const cosA = (d1x * d2x + d1y * d2y + d1z * d2z) / (l1 * l2);
+        if (cosA < 0.74) isCorner = true; // > ~42° sharp turn
+      }
+    }
+    if (isCorner) {
+      out.push(nodes[i][0], nodes[i][1], nodes[i][2]);
+    }
+  }
+  return new Float32Array(out);
+}
+
+/**
+ * Decomposes the guide's feature edge graph into continuous selectable CAD chains
+ * (e.g. an entire curved arch or straight edge between 3-edge corners is 1 clickable chain!).
+ */
+function buildGuideEdgeChains(graph: FeatureEdgeGraph): GuideEdgeChain[] {
+  const { nodes, adj } = graph;
+  const chains: GuideEdgeChain[] = [];
+  if (nodes.length === 0) return chains;
+
+  const isJunction = new Uint8Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) {
+    const deg = adj[i].length;
+    if (deg !== 2) {
+      isJunction[i] = 1;
+    } else {
+      const a = nodes[adj[i][0].to];
+      const p = nodes[i];
+      const b = nodes[adj[i][1].to];
+      const d1x = p[0] - a[0], d1y = p[1] - a[1], d1z = p[2] - a[2];
+      const d2x = b[0] - p[0], d2y = b[1] - p[1], d2z = b[2] - p[2];
+      const l1 = Math.hypot(d1x, d1y, d1z);
+      const l2 = Math.hypot(d2x, d2y, d2z);
+      if (l1 > 1e-6 && l2 > 1e-6) {
+        const cosA = (d1x * d2x + d1y * d2y + d1z * d2z) / (l1 * l2);
+        if (cosA < 0.7) isJunction[i] = 1; // Break chains at sharp corners (> ~45°)
+      }
+    }
+  }
+
+  const visited = new Set<string>();
+  const eKey = (u: number, v: number) => (u < v ? `${u}_${v}` : `${v}_${u}`);
+
+  const finalizeChain = (nodeSeq: number[], isClosed: boolean) => {
+    if (nodeSeq.length < 2) return;
+    const pts = nodeSeq.map((idx) => nodes[idx]);
+    let totalLen = 0;
+    const segLens: number[] = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const l = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      segLens.push(l);
+      totalLen += l;
+    }
+    if (totalLen < 1e-4) return;
+
+    const half = totalLen * 0.5;
+    let accum = 0;
+    let midpoint: Vec3 = pts[Math.floor(pts.length / 2)];
+    for (let i = 0; i < segLens.length; i++) {
+      const sl = segLens[i];
+      if (accum + sl >= half && sl > 1e-8) {
+        const t = (half - accum) / sl;
+        const a = pts[i];
+        const b = pts[i + 1];
+        midpoint = [
+          a[0] + (b[0] - a[0]) * t,
+          a[1] + (b[1] - a[1]) * t,
+          a[2] + (b[2] - a[2]) * t,
+        ];
+        break;
+      }
+      accum += sl;
+    }
+
+    chains.push({
+      id: chains.length + 1,
+      points: pts,
+      start: pts[0],
+      end: pts[pts.length - 1],
+      midpoint,
+      length: totalLen,
+      isClosed,
+    });
+  };
+
+  // Pass 1: Trace all chains starting from junction nodes
+  for (let start = 0; start < nodes.length; start++) {
+    if (!isJunction[start]) continue;
+    for (const nb of adj[start]) {
+      const k = eKey(start, nb.to);
+      if (visited.has(k)) continue;
+      visited.add(k);
+
+      const seq = [start, nb.to];
+      let prev = start;
+      let curr = nb.to;
+      let guard = 10000;
+
+      while (!isJunction[curr] && guard-- > 0) {
+        const nextEdge = adj[curr].find((e) => e.to !== prev);
+        if (!nextEdge) break;
+        const nk = eKey(curr, nextEdge.to);
+        if (visited.has(nk)) break;
+        visited.add(nk);
+        seq.push(nextEdge.to);
+        prev = curr;
+        curr = nextEdge.to;
+        if (curr === start) break;
+      }
+      finalizeChain(seq, curr === start);
+    }
+  }
+
+  // Pass 2: Trace any remaining pure closed loops (e.g. smooth circular rims with all degree-2 nodes)
+  for (let start = 0; start < nodes.length; start++) {
+    for (const nb of adj[start]) {
+      const k = eKey(start, nb.to);
+      if (visited.has(k)) continue;
+      visited.add(k);
+
+      const seq = [start, nb.to];
+      let prev = start;
+      let curr = nb.to;
+      let guard = 10000;
+
+      while (curr !== start && guard-- > 0) {
+        const nextEdge = adj[curr].find((e) => e.to !== prev && !visited.has(eKey(curr, e.to)));
+        if (!nextEdge) break;
+        visited.add(eKey(curr, nextEdge.to));
+        seq.push(nextEdge.to);
+        prev = curr;
+        curr = nextEdge.to;
+      }
+      finalizeChain(seq, curr === start);
+    }
+  }
+
+  return chains;
+}
+
 function finalizeGuideAsset(
   name: string,
   format: 'STL' | 'STEP' | 'DEMO',
   geometry: THREE.BufferGeometry,
   extraSnapPoints?: Vec3[]
 ): GuideAsset {
+  // Always center the guide geometry around its exact bounding-box center -> (0, 0, 0)
+  geometry.computeBoundingBox();
+  let centeredExtra = extraSnapPoints;
+  if (geometry.boundingBox && !geometry.boundingBox.isEmpty()) {
+    const center = new THREE.Vector3();
+    geometry.boundingBox.getCenter(center);
+    geometry.translate(-center.x, -center.y, -center.z);
+    if (extraSnapPoints) {
+      centeredExtra = extraSnapPoints.map((p) => [
+        p[0] - center.x,
+        p[1] - center.y,
+        p[2] - center.z,
+      ]);
+    }
+  }
+
   if (!geometry.getAttribute('normal')) {
     geometry.computeVertexNormals();
   }
@@ -322,7 +513,9 @@ function finalizeGuideAsset(
 
   const edgesGeometry = new THREE.EdgesGeometry(geometry, 18);
   const featureGraph = buildFeatureEdgeGraph(geometry);
-  const snapVertices = extractSnapVertices(geometry, extraSnapPoints);
+  const cornerVertices = extractCornerVertices(featureGraph);
+  const edgeChains = buildGuideEdgeChains(featureGraph);
+  const snapVertices = extractSnapVertices(geometry, centeredExtra);
   const index = geometry.getIndex();
   const pos = geometry.getAttribute('position');
   const triangleCount = index ? Math.floor(index.count / 3) : Math.floor((pos?.count ?? 0) / 3);
@@ -331,9 +524,11 @@ function finalizeGuideAsset(
     name,
     format,
     geometry,
+    cornerVertices,
     snapVertices,
     edgesGeometry,
     featureGraph,
+    edgeChains,
     boundingBox: geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3(),
     triangleCount,
   };

@@ -407,6 +407,19 @@ button.danger {
   background: currentColor;
 }
 
+.snap-reticle[data-kind='guide-corner'] {
+  width: 26px;
+  height: 26px;
+  margin-left: -13px;
+  margin-top: -13px;
+  border-color: #f59e0b;
+  color: #fde047;
+  border-width: 2.5px;
+  border-radius: 4px;
+  transform: rotate(45deg);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.75);
+}
+
 .snap-reticle[data-kind='guide-vertex'] {
   border-color: #fde047;
   color: #fde047;

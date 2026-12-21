@@ -18,29 +18,32 @@ app.innerHTML = `
       </div>
       <div class="toolbar-sep"></div>
       <input id="file-input" type="file" accept=".stl,.step,.stp" hidden />
-      <button id="btn-load" title="Cargar STL o STEP como guía bloqueada">📂 Cargar STL / STEP</button>
+      <button id="btn-load" title="Cargar STL o STEP como guía bloqueada (centrada en 0,0,0)">📂 Cargar STL / STEP</button>
       <button id="btn-demo-arch" title="Cargar pieza arqueada de prueba">Demo Arco</button>
       <button id="btn-demo-dome" title="Cargar pieza con domo de prueba">Demo Domo</button>
     </div>
 
     <div class="toolbar-group">
-      <button id="tool-vertex" class="active" title="Modo 1: Colocar vértices con imán a la guía (V)">
-        ● Poner Vértices <span class="kbd">V</span>
+      <button id="tool-vertex" class="active" title="Modo 1: Colocar vértices con imán (prioriza esquinas 3+ aristas) (V)">
+        ● Vértices <span class="kbd">V</span>
       </button>
-      <button id="tool-face" title="Modo 2: Clic en 2 vértices para Arista (Enter) o 3-4 para Cara CAD (F)">
-        ⬡ Crear Aristas / Caras <span class="kbd">F</span>
+      <button id="tool-face" title="Modo 2: Clic en tus vértices CAD (2 = Arista, 3-4 = Cara) (F)">
+        ⬡ Aristas / Caras <span class="kbd">F</span>
       </button>
-      <button id="tool-curve" title="Modo 3: Seleccionar una cara CAD y curvarla en NURBS (C)">
-        ⌒ Curvar Cara <span class="kbd">C</span>
+      <button id="tool-guide-edge" title="Modo 3: Elegir tu arista CAD y luego 1 arista guía para seguirla, o elegir aristas guía para crear cara (E)">
+        🧲 Calcar Guía <span class="kbd">E</span>
       </button>
-      <button id="tool-select" title="Modo 4: Seleccionar vértices/caras para mover (G) o borrar (X) (S)">
+      <button id="tool-curve" title="Modo 4: Seleccionar una cara CAD y curvarla en NURBS (C)">
+        ⌒ Curvar <span class="kbd">C</span>
+      </button>
+      <button id="tool-select" title="Modo 5: Seleccionar vértices/aristas/caras CAD para mover (G) o borrar (X) (S)">
         ↖ Mover / Borrar <span class="kbd">S</span>
       </button>
 
       <div class="toolbar-sep"></div>
 
-      <button id="btn-make-face" title="Crear Arista (2 vértices) o Cara CAD (3+ vértices) — tecla Enter">
-        ✓ Crear Arista / Cara <span class="kbd">Enter</span>
+      <button id="btn-make-face" title="Crear Arista (2 vértices), Cara CAD (3+ vértices), o Cara desde aristas guía (Enter)">
+        ✓ Arista / Cara <span class="kbd">Enter</span>
       </button>
       <button id="btn-close-holes" class="warn" title="Detecta y tapa automáticamente todos los agujeros abiertos">
         🩹 Cerrar Agujeros <span id="hole-badge"></span>
@@ -68,7 +71,7 @@ app.innerHTML = `
     </div>
     <div class="view-label-hud" id="view-label-hud">Usuario Perspectiva</div>
     <div class="guide-pill" id="guide-pill">
-      <span>🔒 Guía bloqueada:</span>
+      <span>🔒 Guía bloqueada (centrada):</span>
       <strong id="guide-name">Cargando…</strong>
     </div>
     <div class="drop-overlay" id="drop-overlay">Soltá tu archivo .STL o .STEP aquí para cargarlo como Guía</div>
@@ -108,14 +111,15 @@ app.innerHTML = `
       </div>
 
       <div class="row">
-        <label><input type="checkbox" id="chk-open-edges" checked /> Resaltar bordes abiertos</label>
+        <label><input type="checkbox" id="chk-open-edges" checked /> Bordes abiertos</label>
+        <label><input type="checkbox" id="chk-grid-vis" checked /> Grilla XY</label>
       </div>
     </section>
 
     <!-- VERTICES E IMAN -->
     <section class="card">
       <div class="card-title">
-        <span>Vértices, Caras e Imán</span>
+        <span>Vértices, Aristas e Imán</span>
       </div>
 
       <div class="row">
@@ -142,6 +146,9 @@ app.innerHTML = `
         <label><input type="checkbox" id="chk-snap-gvert" checked /> Imán a vértices guía</label>
       </div>
       <div class="row">
+        <label><input type="checkbox" id="chk-snap-corners" checked /> Priorizar esquinas (3+ aristas)</label>
+      </div>
+      <div class="row">
         <label><input type="checkbox" id="chk-snap-gsurf" checked /> Imán a superficie guía</label>
       </div>
       <div class="row">
@@ -160,6 +167,22 @@ app.innerHTML = `
       </div>
     </section>
 
+    <!-- CALCAR GUIA AYUDA RAPIDA -->
+    <section class="card" id="card-trace" style="display:none;">
+      <div class="card-title">
+        <span>🧲 Modo Calcar Guía (E)</span>
+        <span id="trace-badge">Listo</span>
+      </div>
+      <div class="hint-text" id="trace-hint">
+        • <b>Seguir arista guía:</b> hacé clic en una <b>arista tuya CAD</b> y luego clic en la <b>arista guía</b> que querés que copie.<br/>
+        • <b>Crear cara desde guía:</b> hacé clic en 1 a 4 <b>aristas de la guía</b> y apretá <b>Enter</b>.
+      </div>
+      <div class="btn-grid">
+        <button id="btn-trace-create" class="success">✓ Crear desde Guía</button>
+        <button id="btn-trace-clear">Limpiar selección</button>
+      </div>
+    </section>
+
     <!-- CURVAR CARA SELECCIONADA -->
     <section class="card" id="card-curve">
       <div class="card-title">
@@ -168,7 +191,7 @@ app.innerHTML = `
       </div>
 
       <div id="curve-empty" class="hint-text">
-        Entrá a <b>Curvar Cara (C)</b> y hacé clic en una cara CAD para abombarla, arquear sus bordes en NURBS o ajustarla a la guía.
+        Entrá a <b>Curvar (C)</b> y hacé clic en una cara CAD para abombarla, arquear sus bordes en NURBS o ajustarla a la guía.
       </div>
 
       <div id="curve-controls" style="display:none; flex-direction:column; gap:8px;">
@@ -247,7 +270,7 @@ app.innerHTML = `
       <span id="status-sel"></span>
     </div>
     <div>
-      Blender Nav: <b>MMB</b> Orbitar · <b>Shift+MMB</b> Pan · <b>Rueda</b> Zoom · <b>Gizmo</b> Ejes · <b>V</b> Vértices · <b>F</b> Caras · <b>C</b> Curvar · <b>G</b> Mover
+      <b>MMB</b> Orbitar · <b>Shift+MMB</b> Pan · <b>V</b> Vértices · <b>F</b> Caras · <b>E</b> Calcar Guía · <b>C</b> Curvar · <b>Doble clic</b> Borrar vértice/arista
     </div>
   </footer>
 </div>
@@ -266,7 +289,7 @@ function showToast(msg: string): void {
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastEl.classList.remove('visible');
-  }, 2600);
+  }, 2800);
 }
 
 const statusSnapEl = document.getElementById('status-snap')!;
@@ -282,13 +305,16 @@ const viewport = new RetopoViewport(viewportWrap, model, {
     if (!snap) {
       statusSnapEl.textContent =
         viewport.toolMode === 'face'
-          ? 'Modo Caras: hacé clic en tus vértices CAD'
-          : 'Modo inspección';
+          ? 'Modo Aristas/Caras: clic en tus vértices CAD'
+          : viewport.toolMode === 'guide-edge'
+            ? 'Modo Calcar Guía: elegí arista CAD o aristas de la guía'
+            : 'Modo inspección';
       return;
     }
     const labels: Record<SnapResult['kind'], string> = {
       'cad-vertex': '● Vértice CAD propio',
-      'guide-vertex': '◆ Imán: Vértice Guía (bloqueado)',
+      'guide-corner': '★ Imán: Esquina Guía (3+ aristas)',
+      'guide-vertex': '◆ Imán: Vértice Guía',
       'guide-surface': '◌ Imán: Superficie Guía',
       plane: '· Plano XY (Z=0)',
     };
@@ -306,6 +332,7 @@ const dropOverlay = document.getElementById('drop-overlay')!;
 const toolBtns: Record<ToolMode, HTMLButtonElement> = {
   vertex: document.getElementById('tool-vertex') as HTMLButtonElement,
   face: document.getElementById('tool-face') as HTMLButtonElement,
+  'guide-edge': document.getElementById('tool-guide-edge') as HTMLButtonElement,
   curve: document.getElementById('tool-curve') as HTMLButtonElement,
   select: document.getElementById('tool-select') as HTMLButtonElement,
 };
@@ -318,7 +345,7 @@ const btnRedo = document.getElementById('btn-redo') as HTMLButtonElement;
 const btnExportStep = document.getElementById('btn-export-step') as HTMLButtonElement;
 const btnOrtho = document.getElementById('btn-ortho') as HTMLButtonElement;
 
-// Opacities & vertex controls
+// Opacities & visibility controls
 const chkGuideVis = document.getElementById('chk-guide-vis') as HTMLInputElement;
 const rngGuideOp = document.getElementById('rng-guide-op') as HTMLInputElement;
 const valGuideOp = document.getElementById('val-guide-op')!;
@@ -329,16 +356,23 @@ const chkCadVis = document.getElementById('chk-cad-vis') as HTMLInputElement;
 const rngCadOp = document.getElementById('rng-cad-op') as HTMLInputElement;
 const valCadOp = document.getElementById('val-cad-op')!;
 const chkOpenEdges = document.getElementById('chk-open-edges') as HTMLInputElement;
+const chkGridVis = document.getElementById('chk-grid-vis') as HTMLInputElement;
 
 const inpVColor = document.getElementById('inp-vcolor') as HTMLInputElement;
 const rngVSize = document.getElementById('rng-vsize') as HTMLInputElement;
 const valVSize = document.getElementById('val-vsize')!;
 const chkSnapGVert = document.getElementById('chk-snap-gvert') as HTMLInputElement;
+const chkSnapCorners = document.getElementById('chk-snap-corners') as HTMLInputElement;
 const chkSnapGSurf = document.getElementById('chk-snap-gsurf') as HTMLInputElement;
 const chkAutoCloseQuad = document.getElementById('chk-autoclose-quad') as HTMLInputElement;
 const chkFollowCurve = document.getElementById('chk-follow-curve') as HTMLInputElement;
 const rngSnapR = document.getElementById('rng-snap-r') as HTMLInputElement;
 const valSnapR = document.getElementById('val-snap-r')!;
+
+// Trace guide card
+const cardTrace = document.getElementById('card-trace')!;
+const traceBadge = document.getElementById('trace-badge')!;
+const btnTraceCreate = document.getElementById('btn-trace-create') as HTMLButtonElement;
 
 // Curve controls
 const cardCurve = document.getElementById('card-curve')!;
@@ -366,6 +400,8 @@ function syncUI(): void {
     btn.classList.toggle('active', viewport.toolMode === mode);
   }
 
+  chkGridVis.checked = viewport.settings.gridVisible;
+
   const stats = model.analyzeTopology();
   statVerts.textContent = String(stats.vertexCount);
   statFaces.textContent = String(stats.faceCount);
@@ -380,20 +416,54 @@ function syncUI(): void {
   btnRedo.disabled = !model.canRedo();
   btnExportStep.disabled = stats.faceCount === 0;
 
-  const selCount =
-    viewport.toolMode === 'face'
-      ? viewport.faceDraftVertexIds.length
-      : viewport.selectedVertexIds.length;
-  btnMakeFace.disabled = selCount < 2;
-  if (selCount === 2) {
-    btnMakeFace.innerHTML = `⌒ Crear Arista <span class="kbd">Enter</span>`;
-    btnMakeFace.className = 'success';
-  } else if (selCount >= 3) {
-    btnMakeFace.innerHTML = `✓ Crear Cara (${selCount}) <span class="kbd">Enter</span>`;
-    btnMakeFace.className = 'success';
+  // Dynamic primary creation button
+  if (viewport.toolMode === 'guide-edge') {
+    const gcCount = viewport.selectedGuideChainIds.length;
+    btnMakeFace.disabled = gcCount === 0;
+    if (gcCount === 1) {
+      btnMakeFace.innerHTML = `🧲 Copiar Arista <span class="kbd">Enter</span>`;
+      btnMakeFace.className = 'success';
+    } else if (gcCount >= 2) {
+      btnMakeFace.innerHTML = `🧲 Crear Cara (${gcCount}) <span class="kbd">Enter</span>`;
+      btnMakeFace.className = 'success';
+    } else {
+      btnMakeFace.innerHTML = `✓ Crear desde Guía <span class="kbd">Enter</span>`;
+      btnMakeFace.className = '';
+    }
   } else {
-    btnMakeFace.innerHTML = `✓ Arista / Cara <span class="kbd">Enter</span>`;
-    btnMakeFace.className = '';
+    const selCount =
+      viewport.toolMode === 'face'
+        ? viewport.faceDraftVertexIds.length
+        : viewport.selectedVertexIds.length;
+    btnMakeFace.disabled = selCount < 2;
+    if (selCount === 2) {
+      btnMakeFace.innerHTML = `⌒ Crear Arista <span class="kbd">Enter</span>`;
+      btnMakeFace.className = 'success';
+    } else if (selCount >= 3) {
+      btnMakeFace.innerHTML = `✓ Crear Cara (${selCount}) <span class="kbd">Enter</span>`;
+      btnMakeFace.className = 'success';
+    } else {
+      btnMakeFace.innerHTML = `✓ Arista / Cara <span class="kbd">Enter</span>`;
+      btnMakeFace.className = '';
+    }
+  }
+
+  // Trace Guide card visibility
+  if (viewport.toolMode === 'guide-edge') {
+    cardTrace.style.display = 'flex';
+    cardTrace.classList.add('highlight');
+    const gcCount = viewport.selectedGuideChainIds.length;
+    if (viewport.selectedCadEdgeKey) {
+      traceBadge.textContent = 'Esperando arista guía…';
+    } else if (gcCount > 0) {
+      traceBadge.textContent = `${gcCount} arista(s) guía`;
+    } else {
+      traceBadge.textContent = 'Listo';
+    }
+    btnTraceCreate.disabled = gcCount === 0;
+  } else {
+    cardTrace.style.display = 'none';
+    cardTrace.classList.remove('highlight');
   }
 
   if (stats.faceCount === 0) {
@@ -409,10 +479,14 @@ function syncUI(): void {
 
   if (viewport.selectedFaceId !== null) {
     statusSelEl.textContent = `Cara CAD #${viewport.selectedFaceId} seleccionada`;
+  } else if (viewport.selectedCadEdgeKey !== null) {
+    statusSelEl.textContent = `Arista CAD seleccionada`;
+  } else if (viewport.toolMode === 'guide-edge' && viewport.selectedGuideChainIds.length > 0) {
+    statusSelEl.textContent = `${viewport.selectedGuideChainIds.length} arista(s) guía marcada(s)`;
   } else if (viewport.toolMode === 'face' && viewport.faceDraftVertexIds.length > 0) {
-    statusSelEl.textContent = `Armando cara: ${viewport.faceDraftVertexIds.length} vértice(s)`;
-  } else if (selCount > 0) {
-    statusSelEl.textContent = `${selCount} vértice(s) CAD seleccionado(s)`;
+    statusSelEl.textContent = `Marcados: ${viewport.faceDraftVertexIds.length} vértice(s)`;
+  } else if (viewport.selectedVertexIds.length > 0) {
+    statusSelEl.textContent = `${viewport.selectedVertexIds.length} vértice(s) CAD seleccionado(s)`;
   } else {
     statusSelEl.textContent = '';
   }
@@ -453,11 +527,11 @@ function syncUI(): void {
 // --- Load Guide (STL / STEP / Demo) ---
 async function handleLoadFile(file: File): Promise<void> {
   try {
-    showToast(`Cargando ${file.name}…`);
+    showToast(`Cargando y centrando ${file.name}…`);
     const asset = await loadGuideFile(file);
     viewport.setGuideAsset(asset);
-    guideNameEl.textContent = `${asset.name} (${asset.snapVertices.length / 3} vértices guía)`;
-    showToast(`Guía cargada y bloqueada: ${asset.name}`);
+    guideNameEl.textContent = `${asset.name} (${asset.cornerVertices.length / 3} esquinas · ${asset.edgeChains.length} aristas)`;
+    showToast(`Guía centrada y bloqueada: ${asset.name}`);
   } catch (err) {
     console.error(err);
     showToast(err instanceof Error ? err.message : 'Error al cargar el archivo guía');
@@ -475,14 +549,14 @@ document.getElementById('btn-demo-arch')!.addEventListener('click', () => {
   const demo = createDemoGuide('bracket');
   viewport.setGuideAsset(demo);
   guideNameEl.textContent = demo.name;
-  showToast('Guía Demo Arqueada cargada (bloqueada)');
+  showToast('Guía Demo Arqueada centrada y bloqueada');
 });
 
 document.getElementById('btn-demo-dome')!.addEventListener('click', () => {
   const demo = createDemoGuide('domed');
   viewport.setGuideAsset(demo);
   guideNameEl.textContent = demo.name;
-  showToast('Guía Demo Domo cargada (bloqueada)');
+  showToast('Guía Demo Domo centrada y bloqueada');
 });
 
 viewportWrap.addEventListener('dragover', (e) => {
@@ -502,11 +576,15 @@ viewportWrap.addEventListener('drop', (e) => {
 // --- Tool Buttons ---
 toolBtns.vertex.addEventListener('click', () => {
   viewport.setToolMode('vertex');
-  showToast('Modo Poner Vértices: hacé clic sobre la guía con imán');
+  showToast('Modo Vértices: clic sobre la guía (prioriza esquinas 3+ aristas · doble clic borra)');
 });
 toolBtns.face.addEventListener('click', () => {
   viewport.setToolMode('face');
-  showToast('Modo Crear Caras: hacé clic en tus vértices CAD para unirlos');
+  showToast('Modo Aristas/Caras: 2 vértices + Enter = Arista · 3-4 vértices = Cara CAD');
+});
+toolBtns['guide-edge'].addEventListener('click', () => {
+  viewport.setToolMode('guide-edge');
+  showToast('Modo Calcar Guía: elegí tu arista CAD + 1 arista guía, o marcá aristas guía + Enter para crear Cara');
 });
 toolBtns.curve.addEventListener('click', () => {
   viewport.setToolMode('curve');
@@ -514,10 +592,17 @@ toolBtns.curve.addEventListener('click', () => {
 });
 toolBtns.select.addEventListener('click', () => {
   viewport.setToolMode('select');
-  showToast('Modo Mover / Borrar: seleccioná vértices (G mover, X borrar) o caras');
+  showToast('Modo Mover / Borrar: G mover vértice · X o doble clic borrar vértice/arista');
 });
 
 btnMakeFace.addEventListener('click', () => viewport.createFaceFromSelection());
+btnTraceCreate.addEventListener('click', () => viewport.createFromSelectedGuideChains());
+document.getElementById('btn-trace-clear')!.addEventListener('click', () => {
+  viewport.selectedGuideChainIds = [];
+  viewport.selectedCadEdgeKey = null;
+  viewport.rebuildCadVisuals();
+  viewport.setToolMode('guide-edge');
+});
 
 btnCloseHoles.addEventListener('click', () => {
   const res = model.closeAllHoles();
@@ -554,6 +639,7 @@ document.getElementById('btn-clear-cad')!.addEventListener('click', () => {
   viewport.selectedVertexIds = [];
   viewport.selectedFaceId = null;
   viewport.faceDraftVertexIds = [];
+  viewport.selectedCadEdgeKey = null;
   viewport.rebuildCadVisuals();
   syncUI();
   showToast('Capa CAD vaciada (la guía permanece intacta)');
@@ -603,7 +689,7 @@ document.getElementById('btn-frame')!.addEventListener('click', () => {
   viewport.frameScene();
 });
 
-// --- Visual Opacities & Vertex Settings ---
+// --- Visual Opacities, Grid & Vertex Settings ---
 chkGuideVis.addEventListener('change', () => {
   viewport.settings.guideVisible = chkGuideVis.checked;
   viewport.applyVisualSettings();
@@ -637,6 +723,9 @@ chkOpenEdges.addEventListener('change', () => {
   viewport.settings.highlightOpenEdges = chkOpenEdges.checked;
   viewport.applyVisualSettings();
 });
+chkGridVis.addEventListener('change', () => {
+  viewport.setGridVisible(chkGridVis.checked);
+});
 
 inpVColor.addEventListener('input', () => {
   viewport.settings.vertexColor = inpVColor.value;
@@ -659,6 +748,9 @@ rngVSize.addEventListener('input', () => {
 });
 chkSnapGVert.addEventListener('change', () => {
   viewport.settings.snapGuideVertices = chkSnapGVert.checked;
+});
+chkSnapCorners.addEventListener('change', () => {
+  viewport.settings.prioritizeCornerSnap = chkSnapCorners.checked;
 });
 chkSnapGSurf.addEventListener('change', () => {
   viewport.settings.snapGuideSurface = chkSnapGSurf.checked;
@@ -802,24 +894,22 @@ window.addEventListener('keydown', (e) => {
       viewport.setToolMode('face');
     }
   } else if (key === 'e') {
-    if (
-      (viewport.toolMode === 'face' && viewport.faceDraftVertexIds.length === 2) ||
-      (viewport.toolMode === 'select' && viewport.selectedVertexIds.length === 2)
-    ) {
-      viewport.createFaceFromSelection();
-    }
+    viewport.setToolMode('guide-edge');
   } else if (key === 'c') {
     viewport.setToolMode('curve');
   } else if (key === 's') {
     viewport.setToolMode('select');
   } else if (e.key === 'Enter' || e.key === ' ') {
     if (
+      (viewport.toolMode === 'guide-edge' && viewport.selectedGuideChainIds.length > 0) ||
       (viewport.toolMode === 'face' && viewport.faceDraftVertexIds.length >= 2) ||
       (viewport.toolMode === 'select' && viewport.selectedVertexIds.length >= 2)
     ) {
       e.preventDefault();
       viewport.createFaceFromSelection();
     }
+  } else if (key === 'g' && e.shiftKey) {
+    viewport.toggleGrid();
   } else if (key === 'g') {
     if (!viewport.startGrabSelectedVertex()) {
       showToast('Seleccioná 1 vértice CAD (en modo Mover S) para moverlo con G');
@@ -838,6 +928,8 @@ window.addEventListener('keydown', (e) => {
       viewport.selectedVertexIds = [];
       viewport.selectedFaceId = null;
       viewport.faceDraftVertexIds = [];
+      viewport.selectedCadEdgeKey = null;
+      viewport.selectedGuideChainIds = [];
       viewport.rebuildCadVisuals();
       syncUI();
     }

@@ -272,6 +272,10 @@ export class NavigationGizmo {
       : 'Modo Perspectiva activo — Clic o tecla 5 para Ortográfica';
   }
 
+  setGridActive(visible: boolean): void {
+    this.btnGrid.classList.toggle('active', visible);
+  }
+
   private computeProjection(): void {
     const cam = this.cameraCtrl.activeCamera;
     cam.updateMatrixWorld();

@@ -14,12 +14,16 @@ import {
 } from '../cad/math.ts';
 import { CadModel, makeEdgeKey } from '../cad/model.ts';
 import type { ToolMode, Vec3 } from '../cad/types.ts';
-import { traceFeatureEdgeMidpoint, type GuideAsset } from '../guide/guideLoader.ts';
+import {
+  traceFeatureEdgeMidpoint,
+  type GuideAsset,
+  type GuideEdgeChain,
+} from '../guide/guideLoader.ts';
 import { BlenderCameraController } from './BlenderCameraController.ts';
 import { NavigationGizmo } from './NavigationGizmo.ts';
 
 export interface SnapResult {
-  kind: 'cad-vertex' | 'guide-vertex' | 'guide-surface' | 'plane';
+  kind: 'cad-vertex' | 'guide-corner' | 'guide-vertex' | 'guide-surface' | 'plane';
   pos: Vec3;
   normal?: Vec3;
   cadVertexId?: number;
@@ -28,6 +32,7 @@ export interface SnapResult {
 }
 
 export interface VisualSettings {
+  gridVisible: boolean;
   guideVisible: boolean;
   guideOpacity: number; // 0..1
   guideWireVisible: boolean;
@@ -38,6 +43,7 @@ export interface VisualSettings {
   vertexColor: string;
   vertexSize: number; // px (6..26)
   snapGuideVertices: boolean;
+  prioritizeCornerSnap: boolean; // Prioritize 3+ edge CAD corners on guide
   snapGuideSurface: boolean;
   snapRadiusPx: number;
   autoCloseQuad: boolean; // In 'face' mode, auto-create CAD face on 4th vertex click
@@ -84,6 +90,50 @@ function createCircleTexture(fillColor = '#ffffff', ringColor = '#0b0e14'): THRE
   return tex;
 }
 
+function distSqPointToSegment2D(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const l2 = dx * dx + dy * dy;
+  if (l2 < 1e-8) return (px - x1) ** 2 + (py - y1) ** 2;
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / l2));
+  const cx = x1 + t * dx;
+  const cy = y1 + t * dy;
+  return (px - cx) ** 2 + (py - cy) ** 2;
+}
+
+/** Sample point at normalized arc-length fraction t in [0,1] along a polyline */
+function samplePolylineAt(pts: Vec3[], frac: number): Vec3 {
+  if (pts.length === 0) return [0, 0, 0];
+  if (pts.length === 1) return [...pts[0]];
+  let total = 0;
+  const lens: number[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const l = vLen(vSub(pts[i + 1], pts[i]));
+    lens.push(l);
+    total += l;
+  }
+  if (total < 1e-8) return [...pts[0]];
+  const target = Math.max(0, Math.min(1, frac)) * total;
+  let acc = 0;
+  for (let i = 0; i < lens.length; i++) {
+    if (acc + lens[i] >= target && lens[i] > 1e-8) {
+      const u = (target - acc) / lens[i];
+      const a = pts[i];
+      const b = pts[i + 1];
+      return [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+    }
+    acc += lens[i];
+  }
+  return [...pts[pts.length - 1]];
+}
+
 export class RetopoViewport {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
@@ -93,6 +143,7 @@ export class RetopoViewport {
 
   toolMode: ToolMode = 'vertex';
   settings: VisualSettings = {
+    gridVisible: true,
     guideVisible: true,
     guideOpacity: 0.48,
     guideWireVisible: true,
@@ -103,6 +154,7 @@ export class RetopoViewport {
     vertexColor: '#22d3ee',
     vertexSize: 13,
     snapGuideVertices: true,
+    prioritizeCornerSnap: true,
     snapGuideSurface: true,
     snapRadiusPx: 18,
     autoCloseQuad: true,
@@ -111,8 +163,15 @@ export class RetopoViewport {
 
   selectedVertexIds: number[] = [];
   selectedFaceId: number | null = null;
-  /** Vertices picked sequentially in 'face' mode to build a new CAD face */
+  /** Vertices picked sequentially in 'face' mode to build a new CAD edge or face */
   faceDraftVertexIds: number[] = [];
+
+  /** Trace Guide mode ('guide-edge') state */
+  selectedCadEdgeKey: string | null = null;
+  hoveredCadEdgeKey: string | null = null;
+  selectedGuideChainIds: number[] = [];
+  hoveredGuideChainId: number | null = null;
+
   hoveredCadVertexId: number | null = null;
   hoveredFaceId: number | null = null;
   lastSnap: SnapResult | null = null;
@@ -120,6 +179,9 @@ export class RetopoViewport {
   /** Blender-style Grab (G) mode for moving a selected CAD vertex with magnet */
   grabbingVertexId: number | null = null;
   private grabOriginalPos: Vec3 | null = null;
+
+  /** Track timestamp + id of brand-new vertex created on pointerdown so fast accidental double-click in empty space doesn't immediately nuke a brand-new point */
+  private lastCreatedVertexInfo: { id: number; time: number } | null = null;
 
   /** Interactive 3D handle dragging for curving a selected CAD face */
   private draggingHandle: {
@@ -133,12 +195,14 @@ export class RetopoViewport {
   private callbacks: ViewportCallbacks;
   private guideAsset: GuideAsset | null = null;
 
-  // --- Scene Groups (STRICT separation: guideGroup is NEVER selectable!) ---
+  // --- Scene Groups (STRICT separation: guideGroup is NEVER editable!) ---
   private gridGroup = new THREE.Group();
   private guideGroup = new THREE.Group();
   private guideMesh: THREE.Mesh | null = null;
   private guideWire: THREE.LineSegments | null = null;
   private guidePointsObj: THREE.Points | null = null;
+  private guideCornerPointsObj: THREE.Points | null = null;
+  private guideChainOverlayGroup = new THREE.Group();
 
   private cadFacesGroup = new THREE.Group();
   private cadEdgesGroup = new THREE.Group();
@@ -148,11 +212,11 @@ export class RetopoViewport {
 
   private vertexCircleTex: THREE.CanvasTexture;
   private guideDotTex: THREE.CanvasTexture;
+  private guideCornerTex: THREE.CanvasTexture;
   private raycaster = new THREE.Raycaster();
   private rafId = 0;
   private needsRender = true;
 
-  // Snap overlay ring (2D HTML overlay element for crisp pixel-perfect CAD magnet feedback)
   private snapOverlay: HTMLDivElement;
 
   constructor(container: HTMLElement, model: CadModel, callbacks: ViewportCallbacks) {
@@ -166,7 +230,6 @@ export class RetopoViewport {
     this.renderer.sortObjects = true;
     container.appendChild(this.renderer.domElement);
 
-    // 2D Magnet Indicator overlay
     this.snapOverlay = document.createElement('div');
     this.snapOverlay.className = 'snap-reticle';
     this.snapOverlay.style.display = 'none';
@@ -182,7 +245,6 @@ export class RetopoViewport {
       }
     });
 
-    // Interactive Blender-style 3D Navigation Gizmo + vertical tool stack
     this.navGizmo = new NavigationGizmo(
       container,
       this.cameraCtrl,
@@ -196,10 +258,12 @@ export class RetopoViewport {
 
     this.vertexCircleTex = createCircleTexture('#ffffff', '#0b0e14');
     this.guideDotTex = createCircleTexture('#fde047', '#1e293b');
+    this.guideCornerTex = createCircleTexture('#f59e0b', '#0f172a');
 
     this.setupLightingAndGrid();
 
     this.scene.add(this.guideGroup);
+    this.scene.add(this.guideChainOverlayGroup);
     this.scene.add(this.cadFacesGroup);
     this.scene.add(this.cadEdgesGroup);
     this.scene.add(this.cadVerticesGroup);
@@ -225,13 +289,11 @@ export class RetopoViewport {
     dir2.position.set(-160, 130, -90);
     this.scene.add(dir2);
 
-    // Z-Up XY Ground Grid (Blender style!)
     const grid = new THREE.GridHelper(240, 24, 0x334155, 0x1e2533);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.02;
     this.gridGroup.add(grid);
 
-    // Crisp X (red), Y (green), Z (blue) axes
     const makeAxis = (to: [number, number, number], color: number) => {
       const g = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(0, 0, 0),
@@ -243,13 +305,22 @@ export class RetopoViewport {
     this.gridGroup.add(makeAxis([120, 0, 0], 0xef4444));
     this.gridGroup.add(makeAxis([0, 120, 0], 0x22c55e));
     this.gridGroup.add(makeAxis([0, 0, 45], 0x3b82f6));
+    this.gridGroup.visible = this.settings.gridVisible;
     this.scene.add(this.gridGroup);
   }
 
-  toggleGrid(): boolean {
-    this.gridGroup.visible = !this.gridGroup.visible;
+  setGridVisible(visible: boolean): void {
+    this.settings.gridVisible = visible;
+    this.gridGroup.visible = visible;
+    this.navGizmo.setGridActive(visible);
     this.needsRender = true;
-    return this.gridGroup.visible;
+    this.callbacks.onStateChange();
+  }
+
+  toggleGrid(): boolean {
+    const next = !this.settings.gridVisible;
+    this.setGridVisible(next);
+    return next;
   }
 
   getGuideAsset(): GuideAsset | null {
@@ -259,6 +330,8 @@ export class RetopoViewport {
   setGuideAsset(asset: GuideAsset): void {
     this.clearGuideMeshes();
     this.guideAsset = asset;
+    this.selectedGuideChainIds = [];
+    this.hoveredGuideChainId = null;
 
     const guideMat = new THREE.MeshStandardMaterial({
       color: 0x94a3b8,
@@ -283,16 +356,15 @@ export class RetopoViewport {
     this.guideWire.renderOrder = 2;
     this.guideGroup.add(this.guideWire);
 
-    // Optional visible guide snap vertices
     const ptsGeo = new THREE.BufferGeometry();
     ptsGeo.setAttribute('position', new THREE.BufferAttribute(asset.snapVertices, 3));
     const ptsMat = new THREE.PointsMaterial({
       color: 0xfde047,
       map: this.guideDotTex,
-      size: 7,
+      size: 6.5,
       sizeAttenuation: false,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.72,
       alphaTest: 0.15,
     });
     this.guidePointsObj = new THREE.Points(ptsGeo, ptsMat);
@@ -300,7 +372,27 @@ export class RetopoViewport {
     this.guidePointsObj.renderOrder = 3;
     this.guideGroup.add(this.guidePointsObj);
 
+    if (asset.cornerVertices.length > 0) {
+      const cGeo = new THREE.BufferGeometry();
+      cGeo.setAttribute('position', new THREE.BufferAttribute(asset.cornerVertices, 3));
+      const cMat = new THREE.PointsMaterial({
+        color: 0xf59e0b,
+        map: this.guideCornerTex,
+        size: 11,
+        sizeAttenuation: false,
+        transparent: true,
+        opacity: 0.95,
+        alphaTest: 0.15,
+        depthTest: false,
+      });
+      this.guideCornerPointsObj = new THREE.Points(cGeo, cMat);
+      this.guideCornerPointsObj.visible = this.settings.guidePointsVisible;
+      this.guideCornerPointsObj.renderOrder = 4;
+      this.guideGroup.add(this.guideCornerPointsObj);
+    }
+
     this.applyVisualSettings();
+    this.rebuildGuideChainOverlay();
     this.cameraCtrl.frameBox(asset.boundingBox, false);
     this.navGizmo.render();
     this.needsRender = true;
@@ -319,9 +411,13 @@ export class RetopoViewport {
     this.guideMesh = null;
     this.guideWire = null;
     this.guidePointsObj = null;
+    this.guideCornerPointsObj = null;
   }
 
   applyVisualSettings(): void {
+    this.gridGroup.visible = this.settings.gridVisible;
+    this.navGizmo.setGridActive(this.settings.gridVisible);
+
     this.guideGroup.visible = this.settings.guideVisible;
     if (this.guideMesh) {
       const mat = this.guideMesh.material as THREE.MeshStandardMaterial;
@@ -337,6 +433,9 @@ export class RetopoViewport {
     }
     if (this.guidePointsObj) {
       this.guidePointsObj.visible = this.settings.guidePointsVisible;
+    }
+    if (this.guideCornerPointsObj) {
+      this.guideCornerPointsObj.visible = this.settings.guidePointsVisible;
     }
 
     this.cadFacesGroup.visible = this.settings.cadVisible;
@@ -361,11 +460,18 @@ export class RetopoViewport {
     if (mode !== 'face') {
       this.faceDraftVertexIds = [];
     }
-    if (mode === 'vertex' || mode === 'face') {
+    if (mode !== 'guide-edge') {
+      this.selectedGuideChainIds = [];
+      this.hoveredGuideChainId = null;
+      this.selectedCadEdgeKey = null;
+      this.hoveredCadEdgeKey = null;
+    }
+    if (mode === 'vertex' || mode === 'face' || mode === 'guide-edge') {
       this.selectedFaceId = null;
     }
     this.updateSnapReticle(null);
     this.rebuildCadVisuals();
+    this.rebuildGuideChainOverlay();
     this.updateCursor();
     this.callbacks.onStateChange();
     this.needsRender = true;
@@ -376,7 +482,7 @@ export class RetopoViewport {
       this.renderer.domElement.style.cursor = 'move';
     } else if (this.toolMode === 'vertex') {
       this.renderer.domElement.style.cursor = 'crosshair';
-    } else if (this.toolMode === 'face') {
+    } else if (this.toolMode === 'face' || this.toolMode === 'guide-edge') {
       this.renderer.domElement.style.cursor = 'pointer';
     } else if (this.toolMode === 'curve') {
       this.renderer.domElement.style.cursor = 'grab';
@@ -414,14 +520,14 @@ export class RetopoViewport {
     }
   }
 
-  /**
-   * Rebuilds all visual meshes for the editable CAD layer (Faces, Edges, Vertices, Curve Handles).
-   */
   rebuildCadVisuals(): void {
     this.selectedVertexIds = this.selectedVertexIds.filter((id) => this.model.vertices.has(id));
     this.faceDraftVertexIds = this.faceDraftVertexIds.filter((id) => this.model.vertices.has(id));
     if (this.selectedFaceId !== null && !this.model.faces.has(this.selectedFaceId)) {
       this.selectedFaceId = null;
+    }
+    if (this.selectedCadEdgeKey !== null && !this.model.edges.has(this.selectedCadEdgeKey)) {
+      this.selectedCadEdgeKey = null;
     }
 
     this.rebuildCadFacesVisual();
@@ -442,6 +548,30 @@ export class RetopoViewport {
         else c.material.dispose();
       }
     }
+  }
+
+  private rebuildGuideChainOverlay(): void {
+    this.clearGroup(this.guideChainOverlayGroup);
+    if (!this.guideAsset || this.toolMode !== 'guide-edge') return;
+
+    const selectedSet = new Set(this.selectedGuideChainIds);
+    const drawChain = (chain: GuideEdgeChain, color: number, renderOrder: number) => {
+      const pts = chain.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+      const geo = new THREE.BufferGeometry().setFromPoints(pts);
+      const mat = new THREE.LineBasicMaterial({ color, depthTest: false });
+      const line = new THREE.Line(geo, mat);
+      line.renderOrder = renderOrder;
+      this.guideChainOverlayGroup.add(line);
+    };
+
+    for (const chain of this.guideAsset.edgeChains) {
+      if (selectedSet.has(chain.id)) {
+        drawChain(chain, 0xfacc15, 29); // Bright gold selected guide chain
+      } else if (chain.id === this.hoveredGuideChainId) {
+        drawChain(chain, 0xe879f9, 30); // Bright magenta hovered guide chain
+      }
+    }
+    this.needsRender = true;
   }
 
   private rebuildCadFacesVisual(): void {
@@ -530,6 +660,7 @@ export class RetopoViewport {
     const standaloneStraightPts: number[] = [];
     const standaloneCurvedPts: number[] = [];
     const selectedFacePts: number[] = [];
+    const activeEdgePts: number[] = [];
 
     const selectedFaceEdgeKeys = new Set<string>();
     if (this.selectedFaceId !== null) {
@@ -547,10 +678,14 @@ export class RetopoViewport {
       const samples = this.model.sampleEdge(edge.vA, edge.vB, 20);
       const useCount = edgeUseCount.get(edge.key) ?? 0;
       const isSelectedEdge = selectedFaceEdgeKeys.has(edge.key);
+      const isActiveCadEdge =
+        edge.key === this.selectedCadEdgeKey || edge.key === this.hoveredCadEdgeKey;
       const isCurved = this.model.isEdgeCurved(edge.vA, edge.vB);
 
       let targetArr: number[];
-      if (isSelectedEdge) {
+      if (isActiveCadEdge) {
+        targetArr = activeEdgePts;
+      } else if (isSelectedEdge) {
         targetArr = selectedFacePts;
       } else if (useCount === 0) {
         targetArr = isCurved ? standaloneCurvedPts : standaloneStraightPts;
@@ -578,8 +713,9 @@ export class RetopoViewport {
     pushSegs(normalPts, 0x0f172a, 15, true);
     pushSegs(openPts, 0xf97316, 16, true);
     pushSegs(standaloneStraightPts, 0x38bdf8, 17, false);
-    pushSegs(standaloneCurvedPts, 0x4ade80, 18, false); // Bright green curved guide-hugging CAD edges!
+    pushSegs(standaloneCurvedPts, 0x4ade80, 18, false);
     pushSegs(selectedFacePts, 0xfef08a, 19, false);
+    pushSegs(activeEdgePts, 0xf43f5e, 22, false); // Active CAD edge selected/hovered to bind to guide
   }
 
   private rebuildCadVerticesVisual(): void {
@@ -627,7 +763,7 @@ export class RetopoViewport {
     addLayer(normalPos, this.settings.vertexColor, this.settings.vertexSize, 25);
     addLayer(hoverPos, '#ffffff', this.settings.vertexSize + 5, 26);
     addLayer(selectedPos, '#fb923c', this.settings.vertexSize + 5, 27);
-    addLayer(firstDraftPos, '#4ade80', this.settings.vertexSize + 7, 28); // Green = click to close face!
+    addLayer(firstDraftPos, '#4ade80', this.settings.vertexSize + 7, 28);
   }
 
   private rebuildDraftVisual(): void {
@@ -762,9 +898,10 @@ export class RetopoViewport {
   /**
    * Magnet / Snap engine (for placing or moving vertices):
    * 1) Own CAD vertices
-   * 2) Guide Object vertices (read-only! NEVER selectable!)
-   * 3) Guide surface fallback
-   * 4) XY ground plane (Z=0)
+   * 2) Guide Corner Vertices (3+ edges!) — HIGHEST guide priority!
+   * 3) Other Guide vertices
+   * 4) Guide surface fallback
+   * 5) XY ground plane (Z=0)
    */
   private computeSnap(clientX: number, clientY: number, excludeCadVertexId?: number): SnapResult {
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -818,9 +955,11 @@ export class RetopoViewport {
       };
     }
 
-    // 2) Guide Object vertices (MAGNET ONLY — NEVER SELECTABLE!)
-    if (this.guideAsset && this.settings.guideVisible && this.settings.snapGuideVertices) {
-      const arr = this.guideAsset.snapVertices;
+    // Helper to scan a Float32Array of guide points within radiusSq (respecting front-surface occlusion)
+    const findBestGuidePoint = (
+      arr: Float32Array,
+      rSq: number
+    ): { pos: Vec3; px: number; py: number } | null => {
       const camPos = cam.position;
       const hitDist = guideHit ? guideHit.distance : Infinity;
       const tolDepth = guideHit ? Math.max(2.5, this.cameraCtrl.distance * 0.03) : Infinity;
@@ -840,7 +979,7 @@ export class RetopoViewport {
         const px = (tmp.x * 0.5 + 0.5) * width;
         const py = (-tmp.y * 0.5 + 0.5) * height;
         const d2 = (px - sx) * (px - sx) + (py - sy) * (py - sy);
-        if (d2 > radiusSq) continue;
+        if (d2 > rSq) continue;
 
         const worldDist = Math.hypot(vx - camPos.x, vy - camPos.y, vz - camPos.z);
         if (guideHit && worldDist > hitDist + tolDepth) continue;
@@ -854,36 +993,66 @@ export class RetopoViewport {
         }
       }
 
-      if (bestIdx !== -1) {
-        let normal: Vec3 | undefined;
-        if (guideHit?.face) {
-          const n = guideHit.face.normal;
-          normal = [n.x, n.y, n.z];
-        }
+      if (bestIdx === -1) return null;
+      return {
+        pos: [arr[bestIdx], arr[bestIdx + 1], arr[bestIdx + 2]],
+        px: bestPx,
+        py: bestPy,
+      };
+    };
+
+    const guideNormal: Vec3 | undefined = guideHit?.face
+      ? [guideHit.face.normal.x, guideHit.face.normal.y, guideHit.face.normal.z]
+      : undefined;
+
+    // 2) Guide Corner Vertices (3+ edges!) — STRONG PRIORITY with slightly wider magnet radius!
+    if (
+      this.guideAsset &&
+      this.settings.guideVisible &&
+      this.settings.snapGuideVertices &&
+      this.settings.prioritizeCornerSnap &&
+      this.guideAsset.cornerVertices.length > 0
+    ) {
+      const cornerRadiusSq = (this.settings.snapRadiusPx * 1.25) ** 2;
+      const cornerHit = findBestGuidePoint(this.guideAsset.cornerVertices, cornerRadiusSq);
+      if (cornerHit) {
         return {
-          kind: 'guide-vertex',
-          pos: [arr[bestIdx], arr[bestIdx + 1], arr[bestIdx + 2]],
-          normal,
-          screenX: bestPx,
-          screenY: bestPy,
+          kind: 'guide-corner',
+          pos: cornerHit.pos,
+          normal: guideNormal,
+          screenX: cornerHit.px,
+          screenY: cornerHit.py,
         };
       }
     }
 
-    // 3) Guide surface fallback
+    // 3) Regular Guide Object vertices (MAGNET ONLY — NEVER SELECTABLE!)
+    if (this.guideAsset && this.settings.guideVisible && this.settings.snapGuideVertices) {
+      const gHit = findBestGuidePoint(this.guideAsset.snapVertices, radiusSq);
+      if (gHit) {
+        return {
+          kind: 'guide-vertex',
+          pos: gHit.pos,
+          normal: guideNormal,
+          screenX: gHit.px,
+          screenY: gHit.py,
+        };
+      }
+    }
+
+    // 4) Guide surface fallback
     if (guideHit && this.settings.snapGuideSurface) {
       const p = guideHit.point;
-      const n = guideHit.face?.normal;
       return {
         kind: 'guide-surface',
         pos: [p.x, p.y, p.z],
-        normal: n ? [n.x, n.y, n.z] : undefined,
+        normal: guideNormal,
         screenX: sx,
         screenY: sy,
       };
     }
 
-    // 4) Ground XY plane fallback (Z = 0)
+    // 5) Ground XY plane fallback (Z = 0)
     const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
     const hitPt = new THREE.Vector3();
     this.raycaster.ray.intersectPlane(plane, hitPt);
@@ -928,6 +1097,80 @@ export class RetopoViewport {
       }
     }
     return bestId !== null ? { id: bestId, screenX: bestPx, screenY: bestPy } : null;
+  }
+
+  /** Picks ONLY editable CAD edges (straight or curved) in screen space. */
+  private pickCadEdge(clientX: number, clientY: number): string | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cam = this.cameraCtrl.activeCamera;
+    const maxDistSq = 11 * 11;
+    const p1 = new THREE.Vector3();
+    const p2 = new THREE.Vector3();
+
+    let bestKey: string | null = null;
+    let bestScore = Infinity;
+
+    for (const edge of this.model.edges.values()) {
+      const samples = this.model.sampleEdge(edge.vA, edge.vB, 14);
+      for (let i = 0; i < samples.length - 1; i++) {
+        p1.set(samples[i][0], samples[i][1], samples[i][2]).project(cam);
+        p2.set(samples[i + 1][0], samples[i + 1][1], samples[i + 1][2]).project(cam);
+        if ((p1.z < -1 || p1.z > 1) && (p2.z < -1 || p2.z > 1)) continue;
+        const x1 = (p1.x * 0.5 + 0.5) * rect.width;
+        const y1 = (-p1.y * 0.5 + 0.5) * rect.height;
+        const x2 = (p2.x * 0.5 + 0.5) * rect.width;
+        const y2 = (-p2.y * 0.5 + 0.5) * rect.height;
+        const d2 = distSqPointToSegment2D(sx, sy, x1, y1, x2, y2);
+        if (d2 <= maxDistSq) {
+          const score = d2 + ((p1.z + p2.z) * 0.5) * 4;
+          if (score < bestScore) {
+            bestScore = score;
+            bestKey = edge.key;
+          }
+        }
+      }
+    }
+    return bestKey;
+  }
+
+  /** Picks a GuideEdgeChain ONLY when in 'guide-edge' (Calcar Guía) mode! Read-only! */
+  private pickGuideChain(clientX: number, clientY: number): number | null {
+    if (!this.guideAsset || !this.settings.guideVisible) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cam = this.cameraCtrl.activeCamera;
+    const maxDistSq = 13 * 13;
+    const p1 = new THREE.Vector3();
+    const p2 = new THREE.Vector3();
+
+    let bestChainId: number | null = null;
+    let bestScore = Infinity;
+
+    for (const chain of this.guideAsset.edgeChains) {
+      const pts = chain.points;
+      for (let i = 0; i < pts.length - 1; i++) {
+        p1.set(pts[i][0], pts[i][1], pts[i][2]).project(cam);
+        p2.set(pts[i + 1][0], pts[i + 1][1], pts[i + 1][2]).project(cam);
+        if ((p1.z < -1 || p1.z > 1) && (p2.z < -1 || p2.z > 1)) continue;
+        const x1 = (p1.x * 0.5 + 0.5) * rect.width;
+        const y1 = (-p1.y * 0.5 + 0.5) * rect.height;
+        const x2 = (p2.x * 0.5 + 0.5) * rect.width;
+        const y2 = (-p2.y * 0.5 + 0.5) * rect.height;
+        const d2 = distSqPointToSegment2D(sx, sy, x1, y1, x2, y2);
+        if (d2 <= maxDistSq) {
+          const depthBias = ((p1.z + p2.z) * 0.5) * 18;
+          const score = d2 + depthBias;
+          if (score < bestScore) {
+            bestScore = score;
+            bestChainId = chain.id;
+          }
+        }
+      }
+    }
+    return bestChainId;
   }
 
   /** Picks ONLY editable CAD faces (NEVER the guide). */
@@ -1014,10 +1257,138 @@ export class RetopoViewport {
   }
 
   /**
-   * Computes the quadratic Bezier control-point offset so an edge from vA -> vB hugs the curved guide!
-   * 1) Traces shortest path on the guide's real CAD/feature edges (Dijkstra on EdgesGeometry).
-   * 2) Falls back to radial surface raycasts from the chord midpoint onto the smooth guide mesh.
+   * Fits an existing CAD edge to follow a specific GuideEdgeChain chosen by the user!
    */
+  applyGuideChainToCadEdge(edgeKey: string, chainId: number): boolean {
+    if (!this.guideAsset) return false;
+    const edge = this.model.edges.get(edgeKey);
+    const chain = this.guideAsset.edgeChains.find((c) => c.id === chainId);
+    if (!edge || !chain) return false;
+
+    const pA = this.model.getVertexPos(edge.vA);
+    const pB = this.model.getVertexPos(edge.vB);
+    const chord = vSub(pB, pA);
+    const chordLen = vLen(chord);
+    if (chordLen < 1e-5) return false;
+    const chordMid = vMid(pA, pB);
+    const chordDir = vNorm(chord);
+
+    // Find the point along the chosen guide chain closest to the perpendicular bisector plane of (pA, pB)
+    let bestPt: Vec3 = chain.midpoint;
+    let bestMetric = Infinity;
+
+    for (let i = 0; i < chain.points.length - 1; i++) {
+      const a = chain.points[i];
+      const b = chain.points[i + 1];
+      const da = vDot(vSub(a, chordMid), chordDir);
+      const db = vDot(vSub(b, chordMid), chordDir);
+
+      // Exact plane intersection if segment straddles the bisector plane
+      if ((da <= 0 && db >= 0) || (da >= 0 && db <= 0)) {
+        const denom = db - da;
+        const t = Math.abs(denom) > 1e-8 ? -da / denom : 0.5;
+        const hit: Vec3 = [
+          a[0] + (b[0] - a[0]) * t,
+          a[1] + (b[1] - a[1]) * t,
+          a[2] + (b[2] - a[2]) * t,
+        ];
+        const dist = vLen(vSub(hit, chordMid));
+        if (dist < bestMetric) {
+          bestMetric = dist;
+          bestPt = hit;
+        }
+      }
+    }
+
+    // If the chain doesn't cross the bisector plane directly, fall back to its exact midpoint
+    const targetMid = bestMetric < chordLen * 1.2 ? bestPt : chain.midpoint;
+    const delta = vSub(targetMid, chordMid);
+    const newOffset: Vec3 = vLen(delta) <= 0.04 ? [0, 0, 0] : vScale(delta, 2);
+
+    this.model.setEdgeMidOffset(edgeKey, newOffset, true);
+    this.selectedCadEdgeKey = null;
+    this.rebuildCadVisuals();
+    this.rebuildGuideChainOverlay();
+    this.callbacks.onStateChange();
+    this.callbacks.onStatusToast('✓ Arista CAD ajustada siguiendo la arista elegida de la guía');
+    return true;
+  }
+
+  /**
+   * Creates CAD Edges (and a CAD Face when >= 3 corners are spanned!) directly from selected Guide Edge Chains!
+   */
+  createFromSelectedGuideChains(): boolean {
+    if (!this.guideAsset || this.selectedGuideChainIds.length === 0) {
+      this.callbacks.onStatusToast('Hacé clic en 1 o más aristas de la guía primero.');
+      return false;
+    }
+
+    const chains = this.selectedGuideChainIds
+      .map((id) => this.guideAsset!.edgeChains.find((c) => c.id === id))
+      .filter((c): c is GuideEdgeChain => !!c);
+
+    if (chains.length === 0) return false;
+
+    this.model.pushUndo();
+    const cornerVertexIds: number[] = [];
+    const pushCorner = (id: number) => {
+      if (!cornerVertexIds.includes(id)) cornerVertexIds.push(id);
+    };
+
+    for (const chain of chains) {
+      if (chain.isClosed && chains.length === 1) {
+        // Closed curve (e.g. circular rim) -> 4 clean vertices + 4 curved edges -> 1 NURBS CAD face!
+        const cPts = [0, 0.25, 0.5, 0.75].map((f) => samplePolylineAt(chain.points, f));
+        const mPts = [0.125, 0.375, 0.625, 0.875].map((f) => samplePolylineAt(chain.points, f));
+        const vids = cPts.map((p) => this.model.addVertex(p, false).id);
+        for (let i = 0; i < 4; i++) {
+          const a = vids[i];
+          const b = vids[(i + 1) % 4];
+          const midChord = vMid(cPts[i], cPts[(i + 1) % 4]);
+          const delta = vSub(mPts[i], midChord);
+          const offset: Vec3 = vLen(delta) > 0.04 ? vScale(delta, 2) : [0, 0, 0];
+          this.model.addEdge(a, b, offset, false);
+          pushCorner(a);
+        }
+      } else {
+        const vA = this.model.addVertex(chain.start, false);
+        const vB = this.model.addVertex(chain.end, false);
+        const chordMid = vMid(vA.pos, vB.pos);
+        const delta = vSub(chain.midpoint, chordMid);
+        const offset: Vec3 = vLen(delta) > 0.04 ? vScale(delta, 2) : [0, 0, 0];
+        this.model.addEdge(vA.id, vB.id, offset, false);
+        pushCorner(vA.id);
+        pushCorner(vB.id);
+      }
+    }
+
+    let createdFaceId: number | null = null;
+    if (cornerVertexIds.length >= 3) {
+      const face = this.model.addFace(
+        cornerVertexIds,
+        undefined,
+        false,
+        this.settings.followGuideCurves ? this.computeGuideEdgeCurveOffset : undefined
+      );
+      if (face) createdFaceId = face.id;
+    }
+
+    const chainCount = chains.length;
+    this.selectedGuideChainIds = [];
+    this.rebuildCadVisuals();
+    this.rebuildGuideChainOverlay();
+    this.callbacks.onStateChange();
+
+    if (createdFaceId !== null) {
+      this.callbacks.onStatusToast(
+        `✓ Cara CAD #${createdFaceId} creada desde ${chainCount} arista(s) de la guía`
+      );
+    } else {
+      this.callbacks.onStatusToast(`✓ Arista CAD creada calcando la guía`);
+    }
+    return true;
+  }
+
   computeGuideEdgeCurveOffset = (vA: number, vB: number): Vec3 | null => {
     if (!this.settings.followGuideCurves || !this.guideAsset) return null;
     const pA = this.model.getVertexPos(vA);
@@ -1027,22 +1398,19 @@ export class RetopoViewport {
     if (chordLen < 1e-4) return null;
     const chordMid = vMid(pA, pB);
 
-    // 1) Feature-edge shortest path (exact match for arched rims, cylinder caps, chamfers!)
     const featMid = traceFeatureEdgeMidpoint(this.guideAsset.featureGraph, pA, pB);
     if (featMid) {
       const delta = vSub(featMid, chordMid);
       const dLen = vLen(delta);
-      if (dLen <= 0.08) return [0, 0, 0]; // Straight edge on guide!
+      if (dLen <= 0.08) return [0, 0, 0];
       if (dLen < chordLen * 0.65) {
-        return vScale(delta, 2); // B(0.5) = chordMid + 0.5 * midOffset -> hits featMid exactly!
+        return vScale(delta, 2);
       }
     }
 
-    // 2) Smooth surface fallback (for edges crossing a smooth dome/cylinder barrel without a sharp seam)
     if (this.guideMesh) {
       const axis = vNorm(diff);
       const { uAxis, vAxis } = buildOrthonormalBasis(axis);
-      // Probe 8 radial directions perpendicular to chord AB from chordMid to find nearest curved surface
       let bestHit: Vec3 | null = null;
       let bestDist = chordLen * 0.55;
 
@@ -1068,6 +1436,10 @@ export class RetopoViewport {
   };
 
   createFaceFromSelection(): boolean {
+    if (this.toolMode === 'guide-edge') {
+      return this.createFromSelectedGuideChains();
+    }
+
     const ids = this.toolMode === 'face' ? this.faceDraftVertexIds : this.selectedVertexIds;
 
     // 2 VERTICES -> CREATE CAD EDGE (auto-curving along the guide!)
@@ -1122,6 +1494,15 @@ export class RetopoViewport {
   }
 
   deleteSelection(): boolean {
+    if (this.selectedCadEdgeKey !== null) {
+      const key = this.selectedCadEdgeKey;
+      this.model.removeEdge(key);
+      this.selectedCadEdgeKey = null;
+      this.rebuildCadVisuals();
+      this.callbacks.onStateChange();
+      this.callbacks.onStatusToast('✕ Arista CAD eliminada');
+      return true;
+    }
     if (this.selectedFaceId !== null && this.selectedVertexIds.length === 0) {
       const id = this.selectedFaceId;
       this.model.removeFaces([id]);
@@ -1143,8 +1524,44 @@ export class RetopoViewport {
     return false;
   }
 
+  /**
+   * Double-click deletes a CAD Vertex OR a CAD Edge (never touches the locked Guide!).
+   */
+  private onDoubleClick = (e: MouseEvent) => {
+    if (e.button !== 0 || this.cameraCtrl.isNavigating || this.draggingHandle) return;
+
+    // 1) Try deleting a CAD vertex under cursor
+    const pickedV = this.pickCadVertex(e.clientX, e.clientY);
+    if (pickedV) {
+      // Avoid accidental deletion if click #1 JUST created this brand-new vertex milliseconds ago
+      if (
+        this.lastCreatedVertexInfo &&
+        this.lastCreatedVertexInfo.id === pickedV.id &&
+        performance.now() - this.lastCreatedVertexInfo.time < 320
+      ) {
+        return;
+      }
+      this.model.removeVertices([pickedV.id]);
+      this.faceDraftVertexIds = this.faceDraftVertexIds.filter((id) => id !== pickedV.id);
+      this.selectedVertexIds = this.selectedVertexIds.filter((id) => id !== pickedV.id);
+      this.rebuildCadVisuals();
+      this.callbacks.onStateChange();
+      this.callbacks.onStatusToast(`✕ Vértice CAD #${pickedV.id} borrado (doble clic · Ctrl+Z deshacer)`);
+      return;
+    }
+
+    // 2) Try deleting a CAD edge under cursor
+    const pickedEdge = this.pickCadEdge(e.clientX, e.clientY);
+    if (pickedEdge) {
+      this.model.removeEdge(pickedEdge);
+      if (this.selectedCadEdgeKey === pickedEdge) this.selectedCadEdgeKey = null;
+      this.rebuildCadVisuals();
+      this.callbacks.onStateChange();
+      this.callbacks.onStatusToast('✕ Arista CAD borrada (doble clic · Ctrl+Z deshacer)');
+    }
+  };
+
   private onPointerDown = (e: PointerEvent) => {
-    // Ignore camera navigation triggers
     if (e.button === 1 || (e.button === 0 && e.altKey && this.cameraCtrl.options.emulate3Button)) {
       return;
     }
@@ -1152,7 +1569,6 @@ export class RetopoViewport {
       return;
     }
 
-    // Right click cancels Grab or pops last vertex in Face creation mode
     if (e.button === 2) {
       if (this.grabbingVertexId !== null) {
         this.cancelGrab();
@@ -1160,14 +1576,21 @@ export class RetopoViewport {
         this.faceDraftVertexIds.pop();
         this.rebuildCadVisuals();
         this.callbacks.onStateChange();
-        this.callbacks.onStatusToast('Último vértice quitado del borrador de cara');
+        this.callbacks.onStatusToast('Último vértice quitado del borrador');
+      } else if (this.selectedCadEdgeKey !== null) {
+        this.selectedCadEdgeKey = null;
+        this.rebuildCadVisuals();
+        this.callbacks.onStateChange();
+      } else if (this.selectedGuideChainIds.length > 0) {
+        this.selectedGuideChainIds.pop();
+        this.rebuildGuideChainOverlay();
+        this.callbacks.onStateChange();
       }
       return;
     }
 
     if (e.button !== 0) return;
 
-    // Confirm Blender Grab (G)
     if (this.grabbingVertexId !== null) {
       this.grabbingVertexId = null;
       this.grabOriginalPos = null;
@@ -1223,43 +1646,44 @@ export class RetopoViewport {
       }
     }
 
-    // MODE 1: PONER VERTICES (dedicado exclusivamente a colocar vértices con imán)
+    // MODE 1: PONER VERTICES
     if (this.toolMode === 'vertex') {
       const snap = this.computeSnap(e.clientX, e.clientY);
       if (snap.kind === 'cad-vertex' && snap.cadVertexId !== undefined) {
-        this.callbacks.onStatusToast(`Ya existe el vértice CAD #${snap.cadVertexId} en ese punto`);
+        this.callbacks.onStatusToast(`Ya existe el vértice CAD #${snap.cadVertexId} (doble clic para borrar)`);
         return;
       }
       const v = this.model.addVertex(snap.pos);
+      this.lastCreatedVertexInfo = { id: v.id, time: performance.now() };
       const label =
-        snap.kind === 'guide-vertex'
-          ? 'imantado a vértice guía'
-          : snap.kind === 'guide-surface'
-            ? 'sobre superficie guía'
-            : 'en plano XY';
+        snap.kind === 'guide-corner'
+          ? '★ esquina guía 3+ aristas'
+          : snap.kind === 'guide-vertex'
+            ? 'vértice guía'
+            : snap.kind === 'guide-surface'
+              ? 'superficie guía'
+              : 'plano XY';
       this.callbacks.onStatusToast(`● Vértice #${v.id} colocado (${label})`);
       this.rebuildCadVisuals();
       this.callbacks.onStateChange();
       return;
     }
 
-    // MODE 2: CREAR CARAS (dedicado exclusivamente a unir TUS vértices CAD para formar caras)
+    // MODE 2: CREAR ARISTAS / CARAS (solo tus vértices CAD)
     if (this.toolMode === 'face') {
       const picked = this.pickCadVertex(e.clientX, e.clientY);
       if (!picked) {
-        this.callbacks.onStatusToast('Hacé clic sobre tus vértices CAD para armar la cara (la guía está bloqueada)');
+        this.callbacks.onStatusToast('Hacé clic en tus vértices CAD (2 = Arista con Enter, 3-4 = Cara)');
         return;
       }
 
       const vid = picked.id;
 
-      // Clicking the 1st vertex again with >= 3 vertices closes the face immediately (tri/quad/N-gon!)
       if (this.faceDraftVertexIds.length >= 3 && vid === this.faceDraftVertexIds[0]) {
         this.createFaceFromSelection();
         return;
       }
 
-      // Clicking an already-picked vertex (other than first) deselects it
       const existingIdx = this.faceDraftVertexIds.indexOf(vid);
       if (existingIdx >= 0) {
         this.faceDraftVertexIds.splice(existingIdx, 1);
@@ -1276,7 +1700,7 @@ export class RetopoViewport {
       }
 
       if (this.faceDraftVertexIds.length === 2) {
-        this.callbacks.onStatusToast('2 vértices · Enter / E para crear Arista (sigue curva guía), o seguí tocando para Cara');
+        this.callbacks.onStatusToast('2 vértices · Enter para crear Arista (sigue curva guía), o seguí tocando para Cara');
       } else if (this.faceDraftVertexIds.length === 3) {
         this.callbacks.onStatusToast('3 vértices · Clic en 4º para Quad, o clic en el 1º (verde) / Enter para Triángulo');
       } else {
@@ -1288,7 +1712,63 @@ export class RetopoViewport {
       return;
     }
 
-    // MODE 3: CURVAR CARA
+    // MODE 3: CALCAR GUIA (E) — Elegir arista CAD -> seguir arista guía, O seleccionar aristas de la guía -> crear cara!
+    if (this.toolMode === 'guide-edge') {
+      // Case A: User already picked one of their CAD edges -> now clicking a guide chain binds that CAD edge to it!
+      if (this.selectedCadEdgeKey !== null) {
+        const gChainId = this.pickGuideChain(e.clientX, e.clientY);
+        if (gChainId !== null) {
+          this.applyGuideChainToCadEdge(this.selectedCadEdgeKey, gChainId);
+          return;
+        }
+        // Or clicked a different CAD edge
+        const otherCadEdge = this.pickCadEdge(e.clientX, e.clientY);
+        if (otherCadEdge) {
+          this.selectedCadEdgeKey = otherCadEdge === this.selectedCadEdgeKey ? null : otherCadEdge;
+          this.rebuildCadVisuals();
+          this.callbacks.onStateChange();
+          return;
+        }
+        this.selectedCadEdgeKey = null;
+        this.rebuildCadVisuals();
+        this.callbacks.onStateChange();
+        return;
+      }
+
+      // Case B: If no guide chains are marked yet, check if user clicked one of THEIR CAD edges first
+      if (this.selectedGuideChainIds.length === 0) {
+        const cadEdge = this.pickCadEdge(e.clientX, e.clientY);
+        if (cadEdge) {
+          this.selectedCadEdgeKey = cadEdge;
+          this.rebuildCadVisuals();
+          this.callbacks.onStateChange();
+          this.callbacks.onStatusToast('Arista CAD elegida → hacé clic en una arista de la guía para copiar su curva');
+          return;
+        }
+      }
+
+      // Case C: Pick / toggle a Guide Edge Chain to trace directly into CAD edges & faces!
+      const gChainId = this.pickGuideChain(e.clientX, e.clientY);
+      if (gChainId !== null) {
+        const idx = this.selectedGuideChainIds.indexOf(gChainId);
+        if (idx >= 0) {
+          this.selectedGuideChainIds.splice(idx, 1);
+        } else {
+          this.selectedGuideChainIds.push(gChainId);
+        }
+        this.rebuildGuideChainOverlay();
+        this.callbacks.onStateChange();
+        const cnt = this.selectedGuideChainIds.length;
+        if (cnt === 1) {
+          this.callbacks.onStatusToast('1 arista guía marcada · Enter para copiar Arista, o marcá más para armar Cara CAD');
+        } else if (cnt >= 2) {
+          this.callbacks.onStatusToast(`${cnt} aristas guía marcadas · Enter para crear Cara CAD siguiendo la guía`);
+        }
+      }
+      return;
+    }
+
+    // MODE 4: CURVAR CARA
     if (this.toolMode === 'curve') {
       const fId = this.pickCadFace(e.clientX, e.clientY);
       if (fId !== null) {
@@ -1300,11 +1780,12 @@ export class RetopoViewport {
       return;
     }
 
-    // MODE 4: SELECCIONAR / MOVER / BORRAR (solo capa CAD, jamás la guía!)
+    // MODE 5: MOVER / BORRAR (solo capa CAD, jamás la guía!)
     if (this.toolMode === 'select') {
       const pickedV = this.pickCadVertex(e.clientX, e.clientY);
       if (pickedV !== null) {
         this.selectedFaceId = null;
+        this.selectedCadEdgeKey = null;
         if (e.shiftKey) {
           const idx = this.selectedVertexIds.indexOf(pickedV.id);
           if (idx >= 0) this.selectedVertexIds.splice(idx, 1);
@@ -1317,9 +1798,21 @@ export class RetopoViewport {
         return;
       }
 
+      const pickedEdge = this.pickCadEdge(e.clientX, e.clientY);
+      if (pickedEdge !== null) {
+        this.selectedVertexIds = [];
+        this.selectedFaceId = null;
+        this.selectedCadEdgeKey = pickedEdge;
+        this.rebuildCadVisuals();
+        this.callbacks.onStateChange();
+        this.callbacks.onStatusToast('Arista CAD seleccionada (X o doble clic para borrar)');
+        return;
+      }
+
       const fId = this.pickCadFace(e.clientX, e.clientY);
       if (fId !== null) {
         this.selectedVertexIds = [];
+        this.selectedCadEdgeKey = null;
         this.selectedFaceId = fId;
         this.rebuildCadVisuals();
         this.callbacks.onStateChange();
@@ -1329,6 +1822,7 @@ export class RetopoViewport {
       if (!e.shiftKey) {
         this.selectedVertexIds = [];
         this.selectedFaceId = null;
+        this.selectedCadEdgeKey = null;
         this.rebuildCadVisuals();
         this.callbacks.onStateChange();
       }
@@ -1341,7 +1835,6 @@ export class RetopoViewport {
       return;
     }
 
-    // Active 3D handle drag for curving a face
     if (this.draggingHandle) {
       const rect = this.renderer.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(
@@ -1368,7 +1861,6 @@ export class RetopoViewport {
       return;
     }
 
-    // Active Blender Grab (G) mode
     if (this.grabbingVertexId !== null) {
       const snap = this.computeSnap(e.clientX, e.clientY, this.grabbingVertexId);
       this.lastSnap = snap;
@@ -1379,7 +1871,6 @@ export class RetopoViewport {
       return;
     }
 
-    // MODE 1: PONER VERTICES -> full magnet to guide vertices & surface
     if (this.toolMode === 'vertex') {
       const snap = this.computeSnap(e.clientX, e.clientY);
       this.lastSnap = snap;
@@ -1388,7 +1879,6 @@ export class RetopoViewport {
       return;
     }
 
-    // MODE 2: CREAR CARAS -> snaps ONLY to your existing CAD vertices
     if (this.toolMode === 'face') {
       const picked = this.pickCadVertex(e.clientX, e.clientY);
       const prevHover = this.hoveredCadVertexId;
@@ -1420,22 +1910,64 @@ export class RetopoViewport {
       return;
     }
 
-    // MODE 3 & 4: Hover feedback on editable CAD elements
+    // MODE 3: CALCAR GUIA — hover highlights either CAD edge (if picking CAD edge) or Guide Edge Chain!
+    if (this.toolMode === 'guide-edge') {
+      this.updateSnapReticle(null);
+      const prevCadE = this.hoveredCadEdgeKey;
+      const prevGuideC = this.hoveredGuideChainId;
+
+      if (this.selectedCadEdgeKey !== null || this.selectedGuideChainIds.length > 0) {
+        this.hoveredCadEdgeKey = null;
+        this.hoveredGuideChainId = this.pickGuideChain(e.clientX, e.clientY);
+      } else {
+        const cadE = this.pickCadEdge(e.clientX, e.clientY);
+        if (cadE) {
+          this.hoveredCadEdgeKey = cadE;
+          this.hoveredGuideChainId = null;
+        } else {
+          this.hoveredCadEdgeKey = null;
+          this.hoveredGuideChainId = this.pickGuideChain(e.clientX, e.clientY);
+        }
+      }
+
+      if (prevCadE !== this.hoveredCadEdgeKey) {
+        this.rebuildCadEdgesVisual();
+        this.needsRender = true;
+      }
+      if (prevGuideC !== this.hoveredGuideChainId) {
+        this.rebuildGuideChainOverlay();
+      }
+      return;
+    }
+
+    // MODE 4 & 5: Hover feedback
     this.updateSnapReticle(null);
     const prevHoverV = this.hoveredCadVertexId;
     const prevHoverF = this.hoveredFaceId;
+    const prevHoverE = this.hoveredCadEdgeKey;
 
     if (this.toolMode === 'select') {
       const pickedV = this.pickCadVertex(e.clientX, e.clientY);
       this.hoveredCadVertexId = pickedV ? pickedV.id : null;
-      this.hoveredFaceId = this.hoveredCadVertexId === null ? this.pickCadFace(e.clientX, e.clientY) : null;
+      this.hoveredCadEdgeKey =
+        this.hoveredCadVertexId === null ? this.pickCadEdge(e.clientX, e.clientY) : null;
+      this.hoveredFaceId =
+        this.hoveredCadVertexId === null && this.hoveredCadEdgeKey === null
+          ? this.pickCadFace(e.clientX, e.clientY)
+          : null;
     } else if (this.toolMode === 'curve') {
       this.hoveredCadVertexId = null;
+      this.hoveredCadEdgeKey = null;
       this.hoveredFaceId = this.pickCadFace(e.clientX, e.clientY);
     }
 
-    if (prevHoverV !== this.hoveredCadVertexId || prevHoverF !== this.hoveredFaceId) {
+    if (
+      prevHoverV !== this.hoveredCadVertexId ||
+      prevHoverF !== this.hoveredFaceId ||
+      prevHoverE !== this.hoveredCadEdgeKey
+    ) {
       this.rebuildCadFacesVisual();
+      this.rebuildCadEdgesVisual();
       this.rebuildCadVerticesVisual();
       this.needsRender = true;
     }
@@ -1468,6 +2000,7 @@ export class RetopoViewport {
   private bindEvents(): void {
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.onPointerDown);
+    dom.addEventListener('dblclick', this.onDoubleClick);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
     dom.addEventListener('contextmenu', this.onContextMenu);
@@ -1489,6 +2022,7 @@ export class RetopoViewport {
     cancelAnimationFrame(this.rafId);
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.onPointerDown);
+    dom.removeEventListener('dblclick', this.onDoubleClick);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
     dom.removeEventListener('contextmenu', this.onContextMenu);

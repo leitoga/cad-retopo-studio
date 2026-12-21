@@ -74,4 +74,4 @@ export interface FaceCurveMetrics {
   normal: Vec3;
 }
 
-export type ToolMode = 'vertex' | 'face' | 'curve' | 'select';
+export type ToolMode = 'vertex' | 'face' | 'guide-edge' | 'curve' | 'select';
