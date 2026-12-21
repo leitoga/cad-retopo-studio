@@ -88,6 +88,7 @@ async function createWindow() {
 }
 
 app.setName('CAD Retopo Studio');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
 
 app.whenReady().then(() => {
   createWindow();

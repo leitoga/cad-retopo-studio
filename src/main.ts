@@ -275,9 +275,8 @@ const statusSelEl = document.getElementById('status-sel')!;
 
 const viewport = new RetopoViewport(viewportWrap, model, {
   onStateChange: () => syncUI(),
-  onCameraChange: () => {
-    viewLabelHud.textContent = viewport.cameraCtrl.projectionLabel;
-    viewport.navGizmo?.syncOrthoIcon();
+  onCameraChange: (projectionLabel: string) => {
+    viewLabelHud.textContent = projectionLabel;
   },
   onHoverSnap: (snap: SnapResult | null) => {
     if (!snap) {

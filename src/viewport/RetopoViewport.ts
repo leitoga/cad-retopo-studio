@@ -48,7 +48,7 @@ export interface ViewportCallbacks {
   onStateChange: () => void;
   onHoverSnap: (snap: SnapResult | null) => void;
   onStatusToast: (msg: string) => void;
-  onCameraChange: () => void;
+  onCameraChange: (projectionLabel: string) => void;
 }
 
 interface HandleMeta {
@@ -176,7 +176,10 @@ export class RetopoViewport {
     this.cameraCtrl = new BlenderCameraController(this.renderer.domElement, () => {
       this.needsRender = true;
       this.navGizmo?.render();
-      this.callbacks.onCameraChange();
+      this.navGizmo?.syncOrthoIcon();
+      if (this.cameraCtrl) {
+        this.callbacks.onCameraChange(this.cameraCtrl.projectionLabel);
+      }
     });
 
     // Interactive Blender-style 3D Navigation Gizmo + vertical tool stack
@@ -186,7 +189,7 @@ export class RetopoViewport {
       () => this.frameScene(),
       () => this.toggleGrid(),
       () => {
-        this.callbacks.onCameraChange();
+        this.callbacks.onCameraChange(this.cameraCtrl.projectionLabel);
         this.callbacks.onStateChange();
       }
     );
