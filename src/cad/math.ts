@@ -1,7 +1,7 @@
 import type { Vec3 } from './types.ts';
 
 export const EPS = 1e-6;
-export const PLANAR_TOL = 1e-3; // 0.001 mm planarity tolerance
+export const PLANAR_TOL = 1e-2; // 0.01 mm planarity tolerance for real STL/STEP retopo
 
 export function vAdd(a: Vec3, b: Vec3): Vec3 {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -81,8 +81,25 @@ export function computeNewellNormal(pts: Vec3[]): Vec3 {
     nz += (curr[0] - next[0]) * (curr[1] + next[1]);
   }
   const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
-  if (l < 1e-12) return [0, 0, 1];
-  return [nx / l, ny / l, nz / l];
+  if (l > 1e-9) {
+    return [nx / l, ny / l, nz / l];
+  }
+  // Fallback: find largest non-collinear triple (handles symmetric bowties where Newell sums to 0)
+  let bestCross: Vec3 = [0, 0, 1];
+  let bestLen = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      for (let k = j + 1; k < n; k++) {
+        const c = vCross(vSub(pts[j], pts[i]), vSub(pts[k], pts[i]));
+        const cl = vLen(c);
+        if (cl > bestLen) {
+          bestLen = cl;
+          bestCross = c;
+        }
+      }
+    }
+  }
+  return bestLen > 1e-9 ? vScale(bestCross, 1 / bestLen) : [0, 0, 1];
 }
 
 /** Build an orthonormal basis (uAxis, vAxis, normal) from a unit normal. */
@@ -95,7 +112,10 @@ export function buildOrthonormalBasis(normal: Vec3): { uAxis: Vec3; vAxis: Vec3;
 }
 
 /** Check if all points lie on a single plane within tolerance. */
-export function checkPlanarity(pts: Vec3[], tol = PLANAR_TOL): { isPlanar: boolean; normal: Vec3; origin: Vec3; maxDev: number } {
+export function checkPlanarity(
+  pts: Vec3[],
+  tol = PLANAR_TOL
+): { isPlanar: boolean; normal: Vec3; origin: Vec3; maxDev: number } {
   const origin = vCentroid(pts);
   const normal = computeNewellNormal(pts);
   if (pts.length <= 3) {
@@ -122,62 +142,168 @@ function segmentsIntersect2D(
   const d2 = ccw(a, b, d);
   const d3 = ccw(c, d, a);
   const d4 = ccw(c, d, b);
-  return ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9)) &&
-         ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9));
+  return (
+    ((d1 > 1e-8 && d2 < -1e-8) || (d1 < -1e-8 && d2 > 1e-8)) &&
+    ((d3 > 1e-8 && d4 < -1e-8) || (d3 < -1e-8 && d4 > 1e-8))
+  );
 }
 
 /**
  * Ensures vertex order forms a non-self-intersecting loop when projected to its best-fit plane.
- * Crucial when users click 4 vertices in Z-pattern instead of circular order!
+ * Uses 2-opt uncrossing instead of naive centroid-angle sorting, so concave 5+ vertex shapes
+ * (L-shapes, U-shapes, notched brackets) are preserved faithfully instead of scrambled!
  */
 export function untangleLoopOrder(vertexIds: number[], getPos: (id: number) => Vec3): number[] {
   if (vertexIds.length <= 3) return [...vertexIds];
-  const pts = vertexIds.map(getPos);
-  const origin = vCentroid(pts);
-  // Best normal via PCA-like fallback if Newell collapses on bowtie quad
-  let normal = computeNewellNormal(pts);
-  if (vLen(vCross(vSub(pts[1], pts[0]), vSub(pts[2], pts[0]))) > 1e-9) {
-    // Check if Newell collapsed (e.g. symmetric bowtie)
-    let nx = 0, ny = 0, nz = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const curr = pts[i];
-      const next = pts[(i + 1) % pts.length];
-      nx += (curr[1] - next[1]) * (curr[2] + next[2]);
-      ny += (curr[2] - next[2]) * (curr[0] + next[0]);
-      nz += (curr[0] - next[0]) * (curr[1] + next[1]);
-    }
-    if (Math.hypot(nx, ny, nz) < 1e-6) {
-      normal = vNorm(vCross(vSub(pts[1], pts[0]), vSub(pts[2], pts[0])));
-    }
-  }
-  const { uAxis, vAxis } = buildOrthonormalBasis(normal);
-  const proj: Array<[number, number]> = pts.map((p) => {
-    const d = vSub(p, origin);
-    return [vDot(d, uAxis), vDot(d, vAxis)];
-  });
 
-  // Check if current order has any self-intersections
-  let hasCrossing = false;
-  const n = proj.length;
-  for (let i = 0; i < n && !hasCrossing; i++) {
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      if (segmentsIntersect2D(proj[i], proj[(i + 1) % n], proj[j], proj[(j + 1) % n])) {
-        hasCrossing = true;
-        break;
+  const order = [...vertexIds];
+  const n = order.length;
+
+  const projectCurrent = (): Array<[number, number]> => {
+    const pts = order.map(getPos);
+    const origin = vCentroid(pts);
+    const normal = computeNewellNormal(pts);
+    const { uAxis, vAxis } = buildOrthonormalBasis(normal);
+    return pts.map((p) => {
+      const d = vSub(p, origin);
+      return [vDot(d, uAxis), vDot(d, vAxis)];
+    });
+  };
+
+  // Iterative 2-opt uncrossing: only reverses crossed sub-chains, never alters clean concave loops!
+  let improved = true;
+  let guard = n * n * 2;
+  while (improved && guard-- > 0) {
+    improved = false;
+    const proj = projectCurrent();
+    for (let i = 0; i < n && !improved; i++) {
+      const iNext = (i + 1) % n;
+      for (let j = i + 2; j < n; j++) {
+        const jNext = (j + 1) % n;
+        if (i === 0 && j === n - 1) continue;
+        if (segmentsIntersect2D(proj[i], proj[iNext], proj[j], proj[jNext])) {
+          // Reverse sub-array order[i+1 .. j]
+          let l = i + 1;
+          let r = j;
+          while (l < r) {
+            const tmp = order[l];
+            order[l] = order[r];
+            order[r] = tmp;
+            l++;
+            r--;
+          }
+          improved = true;
+          break;
+        }
       }
     }
   }
 
-  if (!hasCrossing) return [...vertexIds];
+  return order;
+}
 
-  // Reorder angularly around centroid
-  const indexed = vertexIds.map((id, idx) => ({
-    id,
-    angle: Math.atan2(proj[idx][1], proj[idx][0]),
-  }));
-  indexed.sort((a, b) => a.angle - b.angle);
-  return indexed.map((item) => item.id);
+/**
+ * Orders a set of vertices using existing undirected edges (e.g. from selected Guide Chains or CAD edges!).
+ * Traces connected edges end-to-end so concave 5+, 6+, 8+ vertex shapes keep their exact CAD topology!
+ */
+export function orderVerticesFromEdges(
+  edges: Array<[number, number]>,
+  getPos: (id: number) => Vec3
+): number[] {
+  if (edges.length === 0) return [];
+
+  // Build adjacency map
+  const adj = new Map<number, number[]>();
+  const addAdj = (u: number, v: number) => {
+    const arr = adj.get(u) ?? [];
+    if (!arr.includes(v)) arr.push(v);
+    adj.set(u, arr);
+  };
+  for (const [a, b] of edges) {
+    if (a === b) continue;
+    addAdj(a, b);
+    addAdj(b, a);
+  }
+
+  // Decompose into connected chains/loops
+  const visitedEdge = new Set<string>();
+  const ek = (a: number, b: number) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+  const chains: number[][] = [];
+
+  // 1) Start from degree-1 endpoints (open chains)
+  for (const [u, nbs] of adj.entries()) {
+    if (nbs.length !== 1) continue;
+    const first = nbs[0];
+    if (visitedEdge.has(ek(u, first))) continue;
+    const seq = [u];
+    let curr = u;
+    let next: number | undefined = first;
+    while (next !== undefined) {
+      visitedEdge.add(ek(curr, next));
+      seq.push(next);
+      const prev = curr;
+      curr = next;
+      next = (adj.get(curr) ?? []).find((x) => x !== prev && !visitedEdge.has(ek(curr, x)));
+    }
+    chains.push(seq);
+  }
+
+  // 2) Trace any remaining closed loops
+  for (const [start, nbs] of adj.entries()) {
+    for (const first of nbs) {
+      if (visitedEdge.has(ek(start, first))) continue;
+      const seq = [start];
+      let curr = start;
+      let next: number | undefined = first;
+      while (next !== undefined) {
+        visitedEdge.add(ek(curr, next));
+        if (next === start) break;
+        seq.push(next);
+        const prev = curr;
+        curr = next;
+        next = (adj.get(curr) ?? []).find((x) => x !== prev && !visitedEdge.has(ek(curr, x)));
+      }
+      chains.push(seq);
+    }
+  }
+
+  if (chains.length === 0) return [];
+  if (chains.length === 1) return chains[0];
+
+  // Stitch multiple open chains greedily by shortest bridge distance (e.g. 2 opposite arches!)
+  const remaining = chains.map((c) => [...c]);
+  let result = remaining.shift()!;
+
+  while (remaining.length > 0) {
+    const tailPos = getPos(result[result.length - 1]);
+    let bestIdx = 0;
+    let bestReverse = false;
+    let bestDist = Infinity;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const ch = remaining[i];
+      const dStart = vDist(tailPos, getPos(ch[0]));
+      const dEnd = vDist(tailPos, getPos(ch[ch.length - 1]));
+      if (dStart < bestDist) {
+        bestDist = dStart;
+        bestIdx = i;
+        bestReverse = false;
+      }
+      if (dEnd < bestDist) {
+        bestDist = dEnd;
+        bestIdx = i;
+        bestReverse = true;
+      }
+    }
+
+    const nextChain = remaining.splice(bestIdx, 1)[0];
+    if (bestReverse) nextChain.reverse();
+    for (const vid of nextChain) {
+      if (!result.includes(vid)) result.push(vid);
+    }
+  }
+
+  return result;
 }
 
 /** Quadratic Bezier curve evaluation B(t) for t in [0, 1]. */
@@ -241,7 +367,6 @@ export function evalBezierPatchNormal(grid: Vec3[][], u: number, v: number): Vec
   const c = vCross([dux, duy, duz], [dvx, dvy, dvz]);
   const l = vLen(c);
   if (l < 1e-10) {
-    // Fallback slightly inside the patch (handles degenerate pole at v=1)
     if (v > 0.99 || v < 0.01 || u > 0.99 || u < 0.01) {
       const uc = Math.min(0.95, Math.max(0.05, u));
       const vc = Math.min(0.95, Math.max(0.05, v));
@@ -253,8 +378,9 @@ export function evalBezierPatchNormal(grid: Vec3[][], u: number, v: number): Vec
 }
 
 /**
- * Simple ear-clipping triangulation for a 2D polygon (handles concave planar N-gons cleanly).
- * Returns triangle index triples referencing the input array.
+ * Robust ear-clipping triangulation for arbitrary 2D-projected polygons (convex, concave,
+ * L-shaped, U-shaped, or polygons with collinear midpoint vertices!).
+ * Picks the highest-quality ear (shortest diagonal) at each step to prevent skinny slivers.
  */
 export function triangulatePlanarPolygon(pts: Vec3[], normal: Vec3): Array<[number, number, number]> {
   const n = pts.length;
@@ -268,7 +394,7 @@ export function triangulatePlanarPolygon(pts: Vec3[], normal: Vec3): Array<[numb
     return [vDot(d, uAxis), vDot(d, vAxis)];
   });
 
-  // Compute signed area to know winding in 2D
+  // Compute signed area to know polygon winding in 2D
   let area2 = 0;
   for (let i = 0; i < n; i++) {
     const a = p2d[i];
@@ -283,22 +409,57 @@ export function triangulatePlanarPolygon(pts: Vec3[], normal: Vec3): Array<[numb
   const cross2 = (a: [number, number], b: [number, number], c: [number, number]) =>
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 
-  const pointInTri = (
+  const dist2Sq = (a: [number, number], b: [number, number]) =>
+    (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+
+  const samePt = (a: [number, number], b: [number, number]) => dist2Sq(a, b) < 1e-10;
+
+  // Strictly checks whether vertex p lies inside triangle (a, b, c) or on the open diagonal (c -> a)
+  const pointBlocksEar = (
     p: [number, number],
     a: [number, number],
     b: [number, number],
     c: [number, number]
   ) => {
+    if (samePt(p, a) || samePt(p, b) || samePt(p, c)) return false;
     const c1 = cross2(a, b, p) * ccwSign;
     const c2 = cross2(b, c, p) * ccwSign;
     const c3 = cross2(c, a, p) * ccwSign;
-    return c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9;
+    // Allow collinear points lying strictly on outer edges (a-b) or (b-c) unless they also intrude
+    if (c1 < -1e-7 || c2 < -1e-7 || c3 < -1e-7) return false;
+    // Inside or on diagonal c-a
+    return true;
   };
 
-  let guard = n * n;
+  let guard = n * n + 10;
   while (indices.length > 3 && guard-- > 0) {
-    let earFound = false;
     const m = indices.length;
+
+    // First remove any strictly collinear vertex (zero-area ear that doesn't affect shape)
+    let removedCollinear = false;
+    for (let i = 0; i < m; i++) {
+      const prev = indices[(i - 1 + m) % m];
+      const curr = indices[i];
+      const next = indices[(i + 1) % m];
+      const area = Math.abs(cross2(p2d[prev], p2d[curr], p2d[next]));
+      if (area <= 1e-7) {
+        // Check curr lies between prev and next (not a 180° spike)
+        const dotDir =
+          (p2d[curr][0] - p2d[prev][0]) * (p2d[next][0] - p2d[curr][0]) +
+          (p2d[curr][1] - p2d[prev][1]) * (p2d[next][1] - p2d[curr][1]);
+        if (dotDir >= -1e-7) {
+          indices.splice(i, 1);
+          removedCollinear = true;
+          break;
+        }
+      }
+    }
+    if (removedCollinear) continue;
+
+    // Pick best valid convex ear (shortest diagonal -> clean triangulation!)
+    let bestEarIdx = -1;
+    let bestDiagSq = Infinity;
+
     for (let i = 0; i < m; i++) {
       const prev = indices[(i - 1 + m) % m];
       const curr = indices[i];
@@ -306,34 +467,139 @@ export function triangulatePlanarPolygon(pts: Vec3[], normal: Vec3): Array<[numb
       const a = p2d[prev];
       const b = p2d[curr];
       const c = p2d[next];
-      if (cross2(a, b, c) * ccwSign <= 1e-9) continue;
+      if (cross2(a, b, c) * ccwSign <= 1e-7) continue;
 
-      let containsOther = false;
+      let blocked = false;
       for (let j = 0; j < m; j++) {
         const idx = indices[j];
         if (idx === prev || idx === curr || idx === next) continue;
-        if (pointInTri(p2d[idx], a, b, c)) {
-          containsOther = true;
+        if (pointBlocksEar(p2d[idx], a, b, c)) {
+          blocked = true;
           break;
         }
       }
-      if (!containsOther) {
-        triangles.push([prev, curr, next]);
-        indices.splice(i, 1);
-        earFound = true;
-        break;
+      if (!blocked) {
+        const dSq = dist2Sq(a, c);
+        if (dSq < bestDiagSq) {
+          bestDiagSq = dSq;
+          bestEarIdx = i;
+        }
       }
     }
-    if (!earFound) {
-      // Fallback fan
-      for (let i = 1; i < indices.length - 1; i++) {
-        triangles.push([indices[0], indices[i], indices[i + 1]]);
+
+    if (bestEarIdx !== -1) {
+      const prev = indices[(bestEarIdx - 1 + m) % m];
+      const curr = indices[bestEarIdx];
+      const next = indices[(bestEarIdx + 1) % m];
+      triangles.push([prev, curr, next]);
+      indices.splice(bestEarIdx, 1);
+    } else {
+      // Relaxed pass: pick the convex ear with shortest diagonal even if near-degenerate
+      let fallbackIdx = -1;
+      let fallbackScore = Infinity;
+      for (let i = 0; i < m; i++) {
+        const prev = indices[(i - 1 + m) % m];
+        const curr = indices[i];
+        const next = indices[(i + 1) % m];
+        if (cross2(p2d[prev], p2d[curr], p2d[next]) * ccwSign > -1e-6) {
+          const dSq = dist2Sq(p2d[prev], p2d[next]);
+          if (dSq < fallbackScore) {
+            fallbackScore = dSq;
+            fallbackIdx = i;
+          }
+        }
       }
-      return triangles;
+      const pick = fallbackIdx !== -1 ? fallbackIdx : 0;
+      const prev = indices[(pick - 1 + m) % m];
+      const curr = indices[pick];
+      const next = indices[(pick + 1) % m];
+      triangles.push([prev, curr, next]);
+      indices.splice(pick, 1);
     }
   }
+
   if (indices.length === 3) {
     triangles.push([indices[0], indices[1], indices[2]]);
   }
   return triangles;
+}
+
+/**
+ * Decomposes an ordered 5+ vertex polygon into clean 3- and 4-sided sub-polygons (Quads + Tris)
+ * by ear-clipping and merging adjacent triangles whose shared diagonal is cleanest!
+ * Used automatically when a 5+ vertex face is non-planar in 3D so every face is a valid B-Rep patch!
+ */
+export function decomposePolygonToQuadsAndTris(
+  vertexIds: number[],
+  getPos: (id: number) => Vec3
+): number[][] {
+  if (vertexIds.length <= 4) return [[...vertexIds]];
+  const pts = vertexIds.map(getPos);
+  const normal = computeNewellNormal(pts);
+  const tris = triangulatePlanarPolygon(pts, normal);
+  if (tris.length === 0) return [[...vertexIds]];
+
+  // Convert local index triangles to vertex ID polygons
+  const polys: number[][] = tris.map(([a, b, c]) => [
+    vertexIds[a],
+    vertexIds[b],
+    vertexIds[c],
+  ]);
+
+  // Greedily merge pairs of triangles sharing an internal edge into clean quads!
+  const used = new Uint8Array(polys.length);
+  const result: number[][] = [];
+
+  for (let i = 0; i < polys.length; i++) {
+    if (used[i]) continue;
+    const t1 = polys[i];
+    let merged = false;
+
+    for (let j = i + 1; j < polys.length; j++) {
+      if (used[j]) continue;
+      const t2 = polys[j];
+
+      // Check if t1 and t2 share exactly 2 vertices (an internal diagonal)
+      const shared: number[] = [];
+      for (const v of t1) {
+        if (t2.includes(v)) shared.push(v);
+      }
+      if (shared.length !== 2) continue;
+
+      // Combine into 4-vertex loop in consistent winding order
+      const opp1 = t1.find((v) => !shared.includes(v))!;
+      const opp2 = t2.find((v) => !shared.includes(v))!;
+      const iOpp1 = t1.indexOf(opp1);
+      const sA = t1[(iOpp1 + 1) % 3];
+      const sB = t1[(iOpp1 + 2) % 3];
+      const quad = [opp1, sA, opp2, sB];
+
+      // Verify the merged quad doesn't self-intersect in 2D
+      const qPts = quad.map(getPos);
+      const qN = computeNewellNormal(qPts);
+      const { uAxis, vAxis } = buildOrthonormalBasis(qN);
+      const orig = vCentroid(qPts);
+      const q2d = qPts.map((p) => {
+        const d = vSub(p, orig);
+        return [vDot(d, uAxis), vDot(d, vAxis)] as [number, number];
+      });
+      const crosses =
+        segmentsIntersect2D(q2d[0], q2d[1], q2d[2], q2d[3]) ||
+        segmentsIntersect2D(q2d[1], q2d[2], q2d[3], q2d[0]);
+      if (crosses) continue;
+
+      used[i] = 1;
+      used[j] = 1;
+      result.push(quad);
+      merged = true;
+      break;
+    }
+
+    if (!merged) {
+      used[i] = 1;
+      result.push(t1);
+    }
+  }
+
+  return result;
 }

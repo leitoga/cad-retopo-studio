@@ -3,9 +3,11 @@ import {
   PLANAR_TOL,
   checkPlanarity,
   computeNewellNormal,
+  decomposePolygonToQuadsAndTris,
   evalBezierPatch3x3,
   evalBezierPatchNormal,
   evalQuadBezier,
+  orderVerticesFromEdges,
   triangulatePlanarPolygon,
   untangleLoopOrder,
   vAdd,
@@ -280,8 +282,27 @@ export class CadModel {
       if (fSig === sortedSig) return null;
     }
 
-    // Untangle self-intersecting order (e.g. Z-order clicks on a quad)
-    let ordered = untangleLoopOrder(unique, (id) => this.getVertexPos(id));
+    // If existing CAD edges connect all these vertices into a single loop/chain, trace them first
+    // so concave 5+ vertex shapes NEVER get scrambled!
+    const subEdges: Array<[number, number]> = [];
+    for (let i = 0; i < unique.length; i++) {
+      for (let j = i + 1; j < unique.length; j++) {
+        if (this.edges.has(makeEdgeKey(unique[i], unique[j]))) {
+          subEdges.push([unique[i], unique[j]]);
+        }
+      }
+    }
+    let ordered: number[];
+    if (subEdges.length >= unique.length - 1) {
+      const traced = orderVerticesFromEdges(subEdges, (id) => this.getVertexPos(id));
+      ordered =
+        traced.length === unique.length
+          ? untangleLoopOrder(traced, (id) => this.getVertexPos(id))
+          : untangleLoopOrder(unique, (id) => this.getVertexPos(id));
+    } else {
+      // Trust user click order; only 2-opt uncross if edges actually cross
+      ordered = untangleLoopOrder(unique, (id) => this.getVertexPos(id));
+    }
 
     // Align winding with adjacent faces if sharing an edge, else referenceNormal
     let matchOpposite = 0;
@@ -312,18 +333,43 @@ export class CadModel {
 
     if (recordUndo) this.pushUndo();
 
+    // Ensure all boundary edges exist (preserving any existing curved edges)
     for (let i = 0; i < ordered.length; i++) {
       const u = ordered[i];
       const v = ordered[(i + 1) % ordered.length];
       const key = makeEdgeKey(u, v);
       const existed = this.edges.has(key);
       const edge = this.ensureEdge(u, v);
-      // Preserve any already-curved standalone/shared edge! Only auto-fit brand-new edges if requested.
       if (!existed && resolveNewEdgeOffset) {
         const autoOffset = resolveNewEdgeOffset(u, v);
         if (autoOffset) {
           edge.midOffset = vClone(autoOffset);
         }
+      }
+    }
+
+    // For N >= 5 vertices: check whether all corners + curved boundary edges lie in ONE plane.
+    // - If coplanar -> 1 clean planar CAD N-gon face (PLANE)!
+    // - If NON-PLANAR in 3D -> cleanly decompose into valid 3- and 4-sided CAD B-Rep faces (Quads + Tris)
+    //   so it NEVER produces broken/twisted faces or invalid STEP geometry!
+    if (ordered.length >= 5) {
+      const checkPts: Vec3[] = ordered.map((id) => this.getVertexPos(id));
+      for (let i = 0; i < ordered.length; i++) {
+        const u = ordered[i];
+        const v = ordered[(i + 1) % ordered.length];
+        if (this.isEdgeCurved(u, v)) {
+          checkPts.push(this.getEdgeControlPoint(u, v));
+        }
+      }
+      const planarity = checkPlanarity(checkPts, PLANAR_TOL * 3);
+      if (!planarity.isPlanar) {
+        const subPolys = decomposePolygonToQuadsAndTris(ordered, (id) => this.getVertexPos(id));
+        let firstFace: CadFace | null = null;
+        for (const poly of subPolys) {
+          const f = this.addFaceExactOrder(poly);
+          if (f && !firstFace) firstFace = f;
+        }
+        return firstFace;
       }
     }
 
@@ -389,17 +435,29 @@ export class CadModel {
 
   /**
    * Determines whether a face is strictly planar (exact PLANE in STEP) or curved/warped (B-Spline NURBS).
+   * Note: a planar N-gon with in-plane curved 2D edges (e.g. a flat wall with an arched top) IS planar!
    */
   isFaceStrictlyPlanar(face: CadFace): boolean {
     if (vLen(face.centerOffset) > 1e-5) return false;
+    const pts: Vec3[] = face.vertexIds.map((id) => this.getVertexPos(id));
     const n = face.vertexIds.length;
+    let hasCurvedEdge = false;
     for (let i = 0; i < n; i++) {
-      if (this.isEdgeCurved(face.vertexIds[i], face.vertexIds[(i + 1) % n])) {
-        return false;
+      const u = face.vertexIds[i];
+      const v = face.vertexIds[(i + 1) % n];
+      if (this.isEdgeCurved(u, v)) {
+        hasCurvedEdge = true;
+        pts.push(this.getEdgeControlPoint(u, v));
       }
     }
-    const pts = face.vertexIds.map((id) => this.getVertexPos(id));
-    return checkPlanarity(pts, PLANAR_TOL).isPlanar;
+    // For 3- or 4-sided faces with curved edges, only treat as PLANE if 100% coplanar (like a flat wall with an arch);
+    // for 5+ vertex faces, check all corners + edge control points together!
+    const res = checkPlanarity(pts, PLANAR_TOL * 2);
+    if (!res.isPlanar) return false;
+    // Keep 4-sided faces with curved edges in NURBS mode only if their edges bend out-of-plane;
+    // if edges bend strictly IN-PLANE (like the flat front wall of an arch), PLANE is exact AND cleaner in STEP!
+    void hasCurvedEdge;
+    return true;
   }
 
   /**
@@ -649,15 +707,29 @@ export class CadModel {
   tessellateFace(face: CadFace, curveSubdiv = 14): TessellatedFace {
     const ids = face.vertexIds;
     if (this.isFaceStrictlyPlanar(face) || ids.length > 4) {
-      const pts = ids.map((id) => this.getVertexPos(id));
-      const normal = computeNewellNormal(pts);
-      const tris = triangulatePlanarPolygon(pts, normal);
-      const positions = new Float32Array(pts.length * 3);
-      const normals = new Float32Array(pts.length * 3);
-      for (let i = 0; i < pts.length; i++) {
-        positions[i * 3] = pts[i][0];
-        positions[i * 3 + 1] = pts[i][1];
-        positions[i * 3 + 2] = pts[i][2];
+      // Sample boundary edges (including any in-plane curved Bezier edges!) so planar faces hug curves cleanly!
+      const outline: Vec3[] = [];
+      for (let i = 0; i < ids.length; i++) {
+        const u = ids[i];
+        const v = ids[(i + 1) % ids.length];
+        if (this.isEdgeCurved(u, v)) {
+          const samples = this.sampleEdge(u, v, curveSubdiv);
+          for (let s = 0; s < samples.length - 1; s++) {
+            outline.push(samples[s]);
+          }
+        } else {
+          outline.push(this.getVertexPos(u));
+        }
+      }
+
+      const normal = computeNewellNormal(outline);
+      const tris = triangulatePlanarPolygon(outline, normal);
+      const positions = new Float32Array(outline.length * 3);
+      const normals = new Float32Array(outline.length * 3);
+      for (let i = 0; i < outline.length; i++) {
+        positions[i * 3] = outline[i][0];
+        positions[i * 3 + 1] = outline[i][1];
+        positions[i * 3 + 2] = outline[i][2];
         normals[i * 3] = normal[0];
         normals[i * 3 + 1] = normal[1];
         normals[i * 3 + 2] = normal[2];

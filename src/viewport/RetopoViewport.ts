@@ -4,6 +4,7 @@ import {
   computeNewellNormal,
   evalBezierPatch3x3,
   evalQuadBezier,
+  orderVerticesFromEdges,
   vAdd,
   vDot,
   vLen,
@@ -1330,9 +1331,10 @@ export class RetopoViewport {
     if (chains.length === 0) return false;
 
     this.model.pushUndo();
-    const cornerVertexIds: number[] = [];
+    const chainEdges: Array<[number, number]> = [];
+    const fallbackCorners: number[] = [];
     const pushCorner = (id: number) => {
-      if (!cornerVertexIds.includes(id)) cornerVertexIds.push(id);
+      if (!fallbackCorners.includes(id)) fallbackCorners.push(id);
     };
 
     for (const chain of chains) {
@@ -1348,6 +1350,7 @@ export class RetopoViewport {
           const delta = vSub(mPts[i], midChord);
           const offset: Vec3 = vLen(delta) > 0.04 ? vScale(delta, 2) : [0, 0, 0];
           this.model.addEdge(a, b, offset, false);
+          chainEdges.push([a, b]);
           pushCorner(a);
         }
       } else {
@@ -1357,21 +1360,30 @@ export class RetopoViewport {
         const delta = vSub(chain.midpoint, chordMid);
         const offset: Vec3 = vLen(delta) > 0.04 ? vScale(delta, 2) : [0, 0, 0];
         this.model.addEdge(vA.id, vB.id, offset, false);
+        chainEdges.push([vA.id, vB.id]);
         pushCorner(vA.id);
         pushCorner(vB.id);
       }
     }
 
+    // Trace exact edge adjacency so 5+, 6+, 8+ vertex concave contours keep their true shape!
+    const orderedCorners =
+      chainEdges.length > 0
+        ? orderVerticesFromEdges(chainEdges, (id) => this.model.getVertexPos(id))
+        : fallbackCorners;
+
+    const facesBefore = this.model.faces.size;
     let createdFaceId: number | null = null;
-    if (cornerVertexIds.length >= 3) {
+    if (orderedCorners.length >= 3) {
       const face = this.model.addFace(
-        cornerVertexIds,
+        orderedCorners,
         undefined,
         false,
         this.settings.followGuideCurves ? this.computeGuideEdgeCurveOffset : undefined
       );
       if (face) createdFaceId = face.id;
     }
+    const facesAdded = this.model.faces.size - facesBefore;
 
     const chainCount = chains.length;
     this.selectedGuideChainIds = [];
@@ -1381,7 +1393,9 @@ export class RetopoViewport {
 
     if (createdFaceId !== null) {
       this.callbacks.onStatusToast(
-        `✓ Cara CAD #${createdFaceId} creada desde ${chainCount} arista(s) de la guía`
+        facesAdded > 1
+          ? `✓ ${facesAdded} caras CAD limpias creadas desde ${chainCount} aristas guía (no-planar)`
+          : `✓ Cara CAD #${createdFaceId} creada desde ${chainCount} arista(s) de la guía`
       );
     } else {
       this.callbacks.onStatusToast(`✓ Arista CAD creada calcando la guía`);
@@ -1469,6 +1483,7 @@ export class RetopoViewport {
       return false;
     }
 
+    const facesBefore = this.model.faces.size;
     const face = this.model.addFace(
       ids,
       undefined,
@@ -1479,6 +1494,7 @@ export class RetopoViewport {
       this.callbacks.onStatusToast('No se pudo crear la cara (ya existe o vértices duplicados).');
       return false;
     }
+    const facesAdded = this.model.faces.size - facesBefore;
     const isCurved = !this.model.isFaceStrictlyPlanar(face);
     this.selectedFaceId = this.toolMode === 'face' ? null : face.id;
     this.selectedVertexIds = [];
@@ -1486,9 +1502,11 @@ export class RetopoViewport {
     this.rebuildCadVisuals();
     this.callbacks.onStateChange();
     this.callbacks.onStatusToast(
-      isCurved
-        ? `✓ Cara CAD curva #${face.id} creada siguiendo aristas curvas (NURBS)`
-        : `✓ Cara CAD plana #${face.id} creada (${face.vertexIds.length} vértices)`
+      facesAdded > 1
+        ? `✓ ${facesAdded} caras CAD limpias creadas (${ids.length} vértices no-planares divididos en Quads/Tris)`
+        : isCurved
+          ? `✓ Cara CAD curva #${face.id} creada siguiendo aristas curvas (NURBS)`
+          : `✓ Cara CAD plana #${face.id} creada (${face.vertexIds.length} vértices)`
     );
     return true;
   }
